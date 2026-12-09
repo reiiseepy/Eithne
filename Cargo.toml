@@ -1,0 +1,25 @@
+[package]
+name = "eithne"
+version = "0.1.0"
+edition = "2024"
+description = "A native GPU-accelerated Windows terminal emulator powered by ConPTY"
+
+[dependencies]
+arboard = "3.4"
+bytemuck = { version = "1.21", features = ["derive"] }
+fontdue = "0.9"
+pollster = "0.4"
+vte = "0.15"
+wgpu = "24"
+winit = "0.30"
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+]

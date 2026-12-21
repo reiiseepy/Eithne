@@ -91,14 +91,10 @@ impl ConPty {
         let mut hpc: HPCON = 0;
         let hr = unsafe { CreatePseudoConsole(size, pty_in_read, pty_out_write, 0, &mut hpc) };
 
-        // ConPTY duplicates these handles internally; close our copies of the PTY-side ends.
-        unsafe {
-            CloseHandle(pty_in_read);
-            CloseHandle(pty_out_write);
-        }
-
         if hr != 0 {
             unsafe {
+                CloseHandle(pty_in_read);
+                CloseHandle(pty_out_write);
                 CloseHandle(pty_in_write);
                 CloseHandle(pty_out_read);
             }
@@ -148,6 +144,22 @@ impl ConPty {
         let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         si.lpAttributeList = attr_list;
+        // Explicit std handles to the pseudo-console slave ends. Console
+        // apps get these from the pseudo-console attachment automatically,
+        // but a GUI-subsystem child (eithne.exe --eithne-shell) does not —
+        // without this its stdio is invalid and the shell reads EOF.
+        unsafe {
+            use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+            use windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
+            SetHandleInformation(pty_in_read, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            SetHandleInformation(pty_out_write, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            SetHandleInformation(pty_in_write, HANDLE_FLAG_INHERIT, 0);
+            SetHandleInformation(pty_out_read, HANDLE_FLAG_INHERIT, 0);
+            si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = pty_in_read;
+            si.StartupInfo.hStdOutput = pty_out_write;
+            si.StartupInfo.hStdError = pty_out_write;
+        }
 
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let mut cmd_wide: Vec<u16> = shell_cmd.encode_utf16().chain(std::iter::once(0)).collect();
@@ -158,7 +170,7 @@ impl ConPty {
                 cmd_wide.as_mut_ptr(),
                 null(),
                 null(),
-                0,
+                1,
                 EXTENDED_STARTUPINFO_PRESENT,
                 null(),
                 null(),
@@ -169,6 +181,9 @@ impl ConPty {
 
         unsafe {
             DeleteProcThreadAttributeList(attr_list);
+            // Our copies of the PTY-side ends; the child inherited its own.
+            CloseHandle(pty_in_read);
+            CloseHandle(pty_out_write);
         }
 
         if created == 0 {
@@ -290,18 +305,22 @@ pub fn apply_card_shape(window: &winit::window::Window, width: u32, height: u32,
 ///
 /// Preference order:
 /// 1. `$EITHNE_SHELL` — a full command line, if set (e.g. `pwsh.exe`).
-/// 2. The personalized Eithne shell (`windows/eithne_shell.py`, Python),
-///    launched as `py.exe -u <script>` (`py.exe` preferred: the `python.exe`
-///    on PATH may be the Microsoft Store stub), when the script is found
-///    next to this executable or in the repo layout (`cargo run` puts the
-///    exe in `target/debug/`, two levels below the repo root, so
-///    `<root>/windows/eithne_shell.py`).
-/// 3. `pwsh.exe` / `powershell.exe` / `cmd.exe`.
+/// 2. The built-in personalized shell (native Rust, this same exe
+///    re-executed with `--eithne-shell`) — always available, which makes
+///    eithne.exe fully portable: copy the one exe to any Windows machine
+///    and the shell works with no Python install or loose script files.
+/// 3. The Python shell (`windows/eithne_shell.py`) via `py.exe`, if found
+///    next to the exe or in the repo layout (kept for development).
+/// 4. `pwsh.exe` / `powershell.exe` / `cmd.exe`.
 pub fn default_shell() -> String {
     if let Ok(custom) = std::env::var("EITHNE_SHELL") {
         if !custom.trim().is_empty() {
             return custom;
         }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        return format!("\"{}\" --eithne-shell", exe.display());
     }
 
     if let Some(script) = find_eithne_shell_script() {

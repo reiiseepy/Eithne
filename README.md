@@ -60,6 +60,15 @@ py windows\eithne_shell.py                  :: interactive shell
 py windows\eithne_shell.py windows\demo.txt :: run the demo script
 ```
 
+### Portable single exe (recommended)
+
+Copy **just `eithne.exe`** (`target\debug\eithne.exe`, or a release build) to
+any Windows 10 (1809+) / 11 PC and run it — no Python install and no loose
+script files needed. The personalized shell is built into the exe itself
+(native Rust, launched internally as `eithne.exe --eithne-shell`), so the
+GUI, tabs and shell all work from that one file. The standalone Python shell
+below remains available for coursework / running in any terminal.
+
 ### Running inside Eithne (Windows)
 
 ```bat
@@ -70,9 +79,11 @@ Eithne's ConPTY launcher (`default_shell()` in `src/pty.rs`) picks the shell
 in this order:
 
 1. `$EITHNE_SHELL` environment variable, if set (a full command line, e.g. `pwsh.exe`);
-2. the Python shell — `py.exe -u windows\eithne_shell.py` — when the script is
-   found next to the Eithne executable or in the repo layout;
-3. `pwsh.exe`, else `powershell.exe`, else `cmd.exe` (original behaviour).
+2. the built-in shell — this same exe re-executed with `--eithne-shell`
+   (native Rust in `src/shell.rs`), which is what makes the exe portable;
+3. the Python shell — `py.exe -u windows\eithne_shell.py` — if found next to
+   the Eithne executable or in the repo layout (development fallback);
+4. `pwsh.exe`, else `powershell.exe`, else `cmd.exe`.
 
 So in the Eithne window you get the personalized shell directly. (Leaving it
 with `exit-eithne` closes the Eithne window too, because its shell process ended.)

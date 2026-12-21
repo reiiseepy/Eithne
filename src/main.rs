@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 mod pty;
 mod renderer;
+mod shell;
 mod terminal;
 
 use std::sync::Arc;
@@ -693,6 +694,14 @@ fn load_window_icon() -> Option<winit::window::Icon> {
 }
 
 fn main() {
+    // Portable single-exe mode: Eithne launches itself with
+    // `--eithne-shell` as the ConPTY child, so the personalized shell is
+    // built into eithne.exe — no Python or script file needed on the
+    // target machine. See shell.rs / pty::default_shell.
+    if std::env::args().nth(1).as_deref() == Some("--eithne-shell") {
+        std::process::exit(shell::run());
+    }
+
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .expect("Failed to create event loop");

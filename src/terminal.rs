@@ -664,11 +664,12 @@ impl Perform for Terminal {
             'P' => {
                 // DCH: Delete Characters
                 let n = param_or(params, 0, 1);
+                let blank = self.blank_cell();
                 let row = &mut self.grid[self.cursor_y];
                 let start = self.cursor_x;
                 let end = (start + n).min(self.cols);
                 row.drain(start..end);
-                row.resize(self.cols, self.blank_cell());
+                row.resize(self.cols, blank);
             }
             '@' => {
                 // ICH: Insert Characters

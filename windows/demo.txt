@@ -1,0 +1,13 @@
+# Eithne demo script - run with:  py eithne_shell.py demo.txt
+# Every command must end with -eithne; lines starting with # are comments.
+pwd-eithne
+ls-eithne
+mkdir-eithne demo-dir
+echo-eithne hello from eithne > greeting.txt
+cat-eithne greeting.txt
+cat-eithne greeting.txt | cat-eithne
+echo-eithne appended line >> greeting.txt
+cat-eithne greeting.txt
+ls-eithne
+history-eithne
+help-eithne

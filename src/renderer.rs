@@ -12,15 +12,106 @@ pub const DEFAULT_BG: [f32; 4] = [0.070, 0.070, 0.105, 1.0]; // #12121b
 pub const DEFAULT_FG: [f32; 4] = [0.804, 0.839, 0.957, 1.0]; // #cdd6f4
 const SELECTION_BG: [f32; 4] = [0.270, 0.278, 0.353, 0.85];
 const CURSOR_COLOR: [f32; 4] = [0.960, 0.878, 0.863, 0.90];
-const PAD_X: f32 = 8.0;
-const PAD_Y: f32 = 8.0;
+/// Floating-card frame (modelled on the SteamIdPatcher window): a small
+/// transparent margin around a rounded card (hairline border), header
+/// strip with title + caption buttons across the top. When maximised the
+/// margin/radius collapse to 0, like there. The margin area itself is
+/// clipped away with SetWindowRgn (see pty::apply_card_shape), so the
+/// desktop shows through outside the card.
+pub const CARD_MARGIN: f32 = 6.0;
+pub const CARD_RADIUS: f32 = 14.0;
+const PAD_X: f32 = 44.0; // card margin + card padding 26
+const HEADER_H: f32 = 56.0;
+/// Tab bar under the header: pills for each terminal tab + a "+" new-tab button.
+pub const TAB_H: f32 = 28.0;
+pub const TAB_W: f32 = 150.0;
+const TAB_GAP: f32 = 8.0;
+const PAD_TOP: f32 = CARD_MARGIN + HEADER_H + TAB_H + 24.0;
+const PAD_BOTTOM: f32 = 36.0;
 const ATLAS_SIZE: u32 = 1024;
+
+/// Caption buttons in the header (36px circles like SteamIdPatcher's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromeButton {
+    Minimize,
+    ToggleMaximize,
+    Close,
+}
+
+pub fn chrome_button_centers(width: f32, maximized: bool) -> [(f32, f32); 3] {
+    let margin = if maximized { 0.0 } else { CARD_MARGIN };
+    let cy = margin + 28.0;
+    let close_x = width - margin - 44.0;
+    [(close_x - 80.0, cy), (close_x - 40.0, cy), (close_x, cy)]
+}
+
+pub fn chrome_button_at(
+    width: f32,
+    maximized: bool,
+    x: f32,
+    y: f32,
+) -> Option<ChromeButton> {
+    let [min, max, close] = chrome_button_centers(width, maximized);
+    let hit = |c: (f32, f32)| (x - c.0).hypot(y - c.1) <= 18.0;
+    if hit(close) {
+        Some(ChromeButton::Close)
+    } else if hit(max) {
+        Some(ChromeButton::ToggleMaximize)
+    } else if hit(min) {
+        Some(ChromeButton::Minimize)
+    } else {
+        None
+    }
+}
+
+pub fn is_title_drag_zone(width: f32, maximized: bool, x: f32, y: f32) -> bool {
+    let margin = if maximized { 0.0 } else { CARD_MARGIN };
+    y <= margin + HEADER_H && chrome_button_at(width, maximized, x, y).is_none()
+}
+
+/// Hit areas in the tab bar (centres must match `fs_bg` in GLASS_WGSL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabHit {
+    Tab(usize),
+    Close(usize),
+    New,
+}
+
+pub fn tab_bar_y(maximized: bool) -> f32 {
+    let margin = if maximized { 0.0 } else { CARD_MARGIN };
+    margin + HEADER_H + 4.0
+}
+
+pub fn tab_hit(width: f32, maximized: bool, tab_count: usize, x: f32, y: f32) -> Option<TabHit> {
+    let _ = width;
+    let y0 = tab_bar_y(maximized);
+    if y < y0 || y > y0 + TAB_H {
+        return None;
+    }
+    let margin = if maximized { 0.0 } else { CARD_MARGIN };
+    let start_x = margin + 26.0;
+    for i in 0..tab_count {
+        let tx = start_x + i as f32 * (TAB_W + TAB_GAP);
+        if x >= tx && x <= tx + TAB_W {
+            if x >= tx + TAB_W - 26.0 {
+                return Some(TabHit::Close(i));
+            }
+            return Some(TabHit::Tab(i));
+        }
+    }
+    let new_x = start_x + tab_count as f32 * (TAB_W + TAB_GAP);
+    if x >= new_x && x <= new_x + TAB_H {
+        return Some(TabHit::New);
+    }
+    None
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct Uniforms {
     screen_size: [f32; 2],
-    _pad: [f32; 2],
+    mouse_pos: [f32; 2],
+    flags: [f32; 4], // [maximised, active_tab, tab_count, unused]
 }
 
 #[repr(C)]
@@ -171,6 +262,8 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    bg_pipeline: wgpu::RenderPipeline,
+    bg_bind_group: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     instance_buffer: wgpu::Buffer,
@@ -233,7 +326,8 @@ impl Renderer {
 
         let uniforms = Uniforms {
             screen_size: [config.width as f32, config.height as f32],
-            _pad: [0.0; 2],
+            mouse_pos: [-100.0, -100.0],
+            flags: [0.0, 0.0, 1.0, 0.0],
         };
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("uniforms"),
@@ -366,6 +460,65 @@ impl Renderer {
             cache: None,
         });
 
+        // Background pass: full-screen Winter mesh gradient + floating card
+        // (see GLASS_WGSL). Reuses the same uniform buffer.
+        let bg_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("eithne_bg_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let bg_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("eithne_bg_bind_group"),
+            layout: &bg_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+        let bg_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("eithne_glass_shader"),
+            source: wgpu::ShaderSource::Wgsl(GLASS_WGSL.into()),
+        });
+        let bg_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("eithne_bg_pipeline_layout"),
+                bind_group_layouts: &[&bg_layout],
+                push_constant_ranges: &[],
+            });
+        let bg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("eithne_bg_pipeline"),
+            layout: Some(&bg_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &bg_shader,
+                entry_point: Some("vs_bg"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &bg_shader,
+                entry_point: Some("fs_bg"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let instance_capacity = 8192;
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("instances"),
@@ -380,6 +533,8 @@ impl Renderer {
             queue,
             config,
             pipeline,
+            bg_pipeline,
+            bg_bind_group,
             uniform_buffer,
             bind_group,
             instance_buffer,
@@ -402,7 +557,8 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
         let uniforms = Uniforms {
             screen_size: [width as f32, height as f32],
-            _pad: [0.0; 2],
+            mouse_pos: [-100.0, -100.0],
+            flags: [0.0, 0.0, 1.0, 0.0],
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -410,7 +566,7 @@ impl Renderer {
 
     pub fn grid_dimensions(&self, width: u32, height: u32) -> (u16, u16) {
         let usable_w = (width as f32 - PAD_X * 2.0).max(self.cell_w);
-        let usable_h = (height as f32 - PAD_Y * 2.0).max(self.cell_h);
+        let usable_h = (height as f32 - PAD_TOP - PAD_BOTTOM).max(self.cell_h);
         let cols = (usable_w / self.cell_w).floor().max(2.0) as u16;
         let rows = (usable_h / self.cell_h).floor().max(2.0) as u16;
         (cols, rows)
@@ -418,17 +574,40 @@ impl Renderer {
 
     pub fn pixel_to_cell(&self, x: f32, y: f32, cols: usize, rows: usize) -> (usize, usize) {
         let c = ((x - PAD_X) / self.cell_w).floor().max(0.0) as usize;
-        let r = ((y - PAD_Y) / self.cell_h).floor().max(0.0) as usize;
+        let r = ((y - PAD_TOP) / self.cell_h).floor().max(0.0) as usize;
         (c.min(cols.saturating_sub(1)), r.min(rows.saturating_sub(1)))
     }
 
-    pub fn render(&mut self, term: &Terminal) {
+    pub fn render(
+        &mut self,
+        term: &Terminal,
+        mouse_pos: [f32; 2],
+        maximized: bool,
+        tab_labels: &[String],
+        active_tab: usize,
+    ) {
+        // Per-frame uniforms for the glass background (card + tab state).
+        self.queue.write_buffer(
+            &self.uniform_buffer,
+            0,
+            bytemuck::bytes_of(&Uniforms {
+                screen_size: [self.config.width as f32, self.config.height as f32],
+                mouse_pos,
+                flags: [
+                    if maximized { 1.0 } else { 0.0 },
+                    active_tab as f32,
+                    tab_labels.len() as f32,
+                    0.0,
+                ],
+            }),
+        );
+
         let mut instances = Vec::with_capacity(term.cols * term.rows * 2);
 
         // Pass 1: Cell backgrounds & selection highlights.
         for r in 0..term.rows {
             let row = term.visible_row(r);
-            let y = PAD_Y + r as f32 * self.cell_h;
+            let y = PAD_TOP + r as f32 * self.cell_h;
             for c in 0..term.cols.min(row.len()) {
                 let cell = &row[c];
                 let x = PAD_X + c as f32 * self.cell_w;
@@ -473,7 +652,7 @@ impl Renderer {
         // Cursor (only when viewing bottom of scrollback).
         if term.cursor_visible && term.scroll_offset == 0 {
             let cx = PAD_X + term.cursor_x as f32 * self.cell_w;
-            let cy = PAD_Y + term.cursor_y as f32 * self.cell_h;
+            let cy = PAD_TOP + term.cursor_y as f32 * self.cell_h;
             instances.push(QuadInstance {
                 pos: [cx, cy],
                 size: [self.cell_w.max(2.0), self.cell_h],
@@ -488,7 +667,7 @@ impl Renderer {
         // Pass 2: Glyphs.
         for r in 0..term.rows {
             let row = term.visible_row(r);
-            let y = PAD_Y + r as f32 * self.cell_h;
+            let y = PAD_TOP + r as f32 * self.cell_h;
             for c in 0..term.cols.min(row.len()) {
                 let cell = &row[c];
                 if cell.ch == ' ' || cell.ch == '\0' {
@@ -533,6 +712,96 @@ impl Renderer {
             }
         }
 
+        // Header text (SteamIdPatcher style): bold-ish title left, muted
+        // subtitle under it. Dark navy on the light mesh header.
+        {
+            let margin = if maximized { 0.0 } else { CARD_MARGIN };
+            let title_x = margin + 26.0;
+            let title_top = margin + 7.0;
+            let subtitle_top = title_top + self.cell_h * 1.08;
+            let texts: [(&str, f32, [f32; 4]); 2] = [
+                ("eithne", title_x, [0.005, 0.017, 0.046, 1.0]),
+                (
+                    "personalized shell",
+                    title_x,
+                    [0.056, 0.119, 0.208, 0.95],
+                ),
+            ];
+            let tops = [title_top, subtitle_top];
+            for (i, (text, start_x, color)) in texts.iter().enumerate() {
+                let top = tops[i];
+                let mut x = *start_x;
+                for ch in text.chars() {
+                    let glyph = self
+                        .atlas
+                        .get_or_insert(&self.queue, &self.font, self.font_size, ch);
+                    if glyph.width > 0.0 && glyph.height > 0.0 {
+                        let gx = (x + glyph.xmin).round();
+                        let gy = (top + self.baseline - glyph.ymin - glyph.height).round();
+                        instances.push(QuadInstance {
+                            pos: [gx, gy],
+                            size: [glyph.width, glyph.height],
+                            uv_min: glyph.uv_min,
+                            uv_max: glyph.uv_max,
+                            color: *color,
+                            mode: 1,
+                            _pad: [0; 3],
+                        });
+                    }
+                    x += self.cell_w;
+                }
+            }
+        }
+
+        // Tab bar text: labels + close "x" per tab, "+" for a new tab.
+        {
+            let margin = if maximized { 0.0 } else { CARD_MARGIN };
+            let y0 = tab_bar_y(maximized);
+            let top = y0 + (TAB_H - self.cell_h) / 2.0;
+            let start_x = margin + 26.0;
+            let mut draw_text = |instances: &mut Vec<QuadInstance>,
+                                 text: &str,
+                                 mut x: f32,
+                                 color: [f32; 4]| {
+                for ch in text.chars() {
+                    let glyph = self
+                        .atlas
+                        .get_or_insert(&self.queue, &self.font, self.font_size, ch);
+                    if glyph.width > 0.0 && glyph.height > 0.0 {
+                        let gx = (x + glyph.xmin).round();
+                        let gy = (top + self.baseline - glyph.ymin - glyph.height).round();
+                        instances.push(QuadInstance {
+                            pos: [gx, gy],
+                            size: [glyph.width, glyph.height],
+                            uv_min: glyph.uv_min,
+                            uv_max: glyph.uv_max,
+                            color,
+                            mode: 1,
+                            _pad: [0; 3],
+                        });
+                    }
+                    x += self.cell_w;
+                }
+            };
+            for (i, label) in tab_labels.iter().enumerate() {
+                let tx = start_x + i as f32 * (TAB_W + TAB_GAP);
+                let fg = if i == active_tab {
+                    [0.85, 0.90, 0.96, 1.0]
+                } else {
+                    [0.005, 0.017, 0.046, 0.95]
+                };
+                draw_text(&mut instances, label, tx + 14.0, fg);
+                draw_text(&mut instances, "x", tx + TAB_W - 24.0, fg);
+            }
+            let new_x = start_x + tab_labels.len() as f32 * (TAB_W + TAB_GAP);
+            draw_text(
+                &mut instances,
+                "+",
+                new_x + TAB_H / 2.0 - self.cell_w / 2.0,
+                [0.85, 0.90, 0.96, 1.0],
+            );
+        }
+
         if instances.len() > self.instance_capacity {
             self.instance_capacity = instances.len().next_power_of_two();
             self.instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -573,9 +842,9 @@ impl Renderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: DEFAULT_BG[0] as f64,
-                            g: DEFAULT_BG[1] as f64,
-                            b: DEFAULT_BG[2] as f64,
+                            r: 0.008,
+                            g: 0.014,
+                            b: 0.030,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -585,6 +854,10 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+
+            pass.set_pipeline(&self.bg_pipeline);
+            pass.set_bind_group(0, &self.bg_bind_group, &[]);
+            pass.draw(0..3, 0..1);
 
             if !instances.is_empty() {
                 pass.set_pipeline(&self.pipeline);
@@ -632,7 +905,8 @@ fn load_system_font() -> Result<Font, String> {
 const SHADER_WGSL: &str = r#"
 struct Uniforms {
     screen_size: vec2<f32>,
-    _pad: vec2<f32>,
+    mouse_pos: vec2<f32>,
+    flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -687,5 +961,172 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     let alpha = textureSample(atlas_tex, atlas_samp, in.uv).r;
     return vec4<f32>(in.color.rgb, in.color.a * alpha);
+}
+"#;
+
+/// Full-screen background modelled on the SteamIdPatcher floating card:
+/// borderless window, a rounded card (small transparent margin via window
+/// region clipping, 14px radius, 1px hairline) filled with the "Winter" mesh
+/// gradient (Snow #F8F9FB, Mist Blue #D4E3EF, Powder Blue #AAC4D3,
+/// Slate #607183, Midnight Blue #1B2D47), a dark recessed well behind the
+/// terminal text, and circular caption buttons (— ▢ ✕) in the header.
+/// Centres must match `chrome_button_centers` above. Values are linear
+/// (the surface is *Srgb), converted from the sRGB palette hexes.
+const GLASS_WGSL: &str = r#"
+struct Uniforms {
+    screen_size: vec2<f32>,
+    mouse_pos: vec2<f32>,
+    flags: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_bg(@builtin(vertex_index) vid: u32) -> VsOut {
+    var corners = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let xy = corners[vid];
+    var out: VsOut;
+    out.pos = vec4<f32>(xy, 0.0, 1.0);
+    out.uv = xy * 0.5 + 0.5;
+    return out;
+}
+
+fn over(dst: vec4<f32>, src: vec4<f32>) -> vec4<f32> {
+    let a = src.a + dst.a * (1.0 - src.a);
+    if (a <= 0.0001) { return vec4<f32>(0.0); }
+    let rgb = (src.rgb * src.a + dst.rgb * dst.a * (1.0 - src.a)) / a;
+    return vec4<f32>(rgb, a);
+}
+
+fn sd_rbox(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - b + vec2<f32>(r);
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+fn sd_seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+fn blob(p: vec2<f32>, c: vec2<f32>, r: f32) -> f32 {
+    let d = length(p - c) / r;
+    return exp(-d * d * 2.6);
+}
+
+fn inv_step(edge0: f32, edge1: f32, x: f32) -> f32 {
+    return 1.0 - smoothstep(edge0, edge1, x);
+}
+
+fn draw_button(p: vec2<f32>, c: vec2<f32>, kind: u32, _mouse: vec2<f32>) -> vec4<f32> {
+    // Plain default-style caption glyphs: no hover disc, no colour effects.
+    var acc = vec4<f32>(0.0);
+    var g = 0.0;
+    if (kind == 0u) {
+        g = inv_step(-1.0, 1.0, sd_rbox(p - c, vec2<f32>(5.0, 1.4), 1.4));
+    } else if (kind == 1u) {
+        g = inv_step(0.5, 1.4, abs(sd_rbox(p - c, vec2<f32>(4.6, 4.6), 0.8)));
+    } else {
+        let d1 = sd_seg(p, c + vec2<f32>(-4.6, -4.6), c + vec2<f32>(4.6, 4.6));
+        let d2 = sd_seg(p, c + vec2<f32>(-4.6, 4.6), c + vec2<f32>(4.6, -4.6));
+        g = inv_step(0.4, 1.3, min(d1, d2));
+    }
+    acc = over(acc, vec4<f32>(vec3<f32>(0.005, 0.017, 0.046), g * 0.95));
+    return acc;
+}
+
+@fragment
+fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
+    let size = uniforms.screen_size;
+    let p = vec2<f32>(in.uv.x, 1.0 - in.uv.y) * size;
+    let maxi = uniforms.flags.x;
+    let active_tab = uniforms.flags.y;
+    let tab_count = uniforms.flags.z;
+    let mouse = uniforms.mouse_pos;
+    let m = max(size.x, size.y);
+    let t = p.y / max(size.y, 1.0);
+
+    // Winter mesh gradient (linear values from the palette hexes).
+    let snow = vec3<f32>(0.93, 0.95, 0.97);
+    let mist = vec3<f32>(0.66, 0.77, 0.87);
+    let powder = vec3<f32>(0.41, 0.56, 0.66);
+    let slate = vec3<f32>(0.116, 0.167, 0.233);
+    let midnight = vec3<f32>(0.007, 0.022, 0.060);
+
+    var col = mix(mist, powder, smoothstep(0.0, 0.45, t));
+    col = mix(col, slate, smoothstep(0.35, 0.78, t));
+    col = mix(col, midnight, smoothstep(0.82, 1.05, t) * 0.75);
+    col += snow * blob(p, vec2<f32>(size.x * 0.36, size.y * -0.06), m * 0.55) * 0.35;
+    col += powder * blob(p, vec2<f32>(size.x * 0.88, size.y * 0.10), m * 0.50) * 0.30;
+    col = mix(col, midnight, blob(p, vec2<f32>(size.x * 0.06, size.y * 0.98), m * 0.50) * 0.85);
+    col = mix(col, slate, blob(p, vec2<f32>(size.x * 0.78, size.y * 0.62), m * 0.55) * 0.35);
+
+    // Floating card: 18px margin, radius 24 (both 0 when maximised).
+    let margin = mix(6.0, 0.0, maxi);
+    let radius = mix(14.0, 0.0, maxi);
+    let d = sd_rbox(p - size * 0.5, size * 0.5 - vec2<f32>(margin), radius);
+    let inside = inv_step(-1.0, 1.0, d);
+
+    // Outside the card: deepened mesh + soft shadow bleeding from the edge.
+    var out = vec4<f32>(col * 0.55, 1.0);
+    let shadow = exp(-max(d, 0.0) * 0.055) * (1.0 - inside) * (1.0 - maxi);
+    out = over(out, vec4<f32>(vec3<f32>(0.0), shadow * 0.5));
+
+    // Card interior: mesh gradient, slightly deepened.
+    out = over(out, vec4<f32>(col * 0.85, inside));
+
+    // Hairline border at the card edge (thin and faint).
+    let ring = inv_step(0.3, 0.9, abs(d + 0.4));
+    out = over(out, vec4<f32>(vec3<f32>(0.02, 0.04, 0.08), ring * 0.18));
+
+    // Dark recessed well behind the terminal text (SteamIdPatcher-style
+    // surface), so light text stays readable over the light mesh.
+    let well_c = vec2<f32>(size.x * 0.5, (98.0 + (size.y - 28.0)) * 0.5);
+    let well_h = vec2<f32>(size.x * 0.5 - 34.0, (size.y - 126.0) * 0.5);
+    let wd = sd_rbox(p - well_c, well_h, 16.0);
+    out = over(out, vec4<f32>(vec3<f32>(0.008, 0.014, 0.028), inv_step(-1.0, 1.0, wd) * 0.52));
+    let wring = inv_step(0.5, 1.3, abs(wd + 0.5));
+    out = over(out, vec4<f32>(vec3<f32>(0.6, 0.7, 0.85), wring * 0.16));
+
+    // Tab bar pills + new-tab button (centres match tab_hit in Rust).
+    let tab_cy = margin + 56.0 + 4.0 + 14.0;
+    let tab_start_x = margin + 26.0;
+    for (var i = 0u; i < 16u; i++) {
+        if (f32(i) >= tab_count) { break; }
+        let tc = vec2<f32>(tab_start_x + f32(i) * 158.0 + 75.0, tab_cy);
+        let td = sd_rbox(p - tc, vec2<f32>(75.0, 14.0), 14.0);
+        var fill = vec3<f32>(1.0);
+        var fa = 0.18;
+        if (f32(i) == active_tab) {
+            fill = vec3<f32>(0.01, 0.02, 0.04);
+            fa = 0.88;
+        }
+        out = over(out, vec4<f32>(fill, inv_step(-1.0, 1.0, td) * fa));
+        let tring = inv_step(0.5, 1.2, abs(td + 0.5));
+        out = over(out, vec4<f32>(vec3<f32>(0.02, 0.04, 0.08), tring * 0.25));
+    }
+    let new_c = vec2<f32>(tab_start_x + tab_count * 158.0 + 14.0, tab_cy);
+    out = over(out, vec4<f32>(
+        vec3<f32>(0.01, 0.02, 0.04),
+        inv_step(13.0, 14.0, length(p - new_c)) * 0.88,
+    ));
+
+    // Caption buttons in the header (centres match chrome_button_centers).
+    let close_c = vec2<f32>(size.x - margin - 44.0, margin + 28.0);
+    out = over(out, draw_button(p, close_c - vec2<f32>(80.0, 0.0), 0u, mouse));
+    out = over(out, draw_button(p, close_c - vec2<f32>(40.0, 0.0), 1u, mouse));
+    out = over(out, draw_button(p, close_c, 2u, mouse));
+
+    return out;
 }
 "#;

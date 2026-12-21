@@ -1,9 +1,13 @@
+// GUI subsystem: without this, Windows allocates a separate console
+// window (hosted by Windows Terminal) for eithne.exe on every launch,
+#![windows_subsystem = "windows"]
 mod pty;
 mod renderer;
 mod terminal;
 
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 use arboard::Clipboard;
 use winit::application::ApplicationHandler;
@@ -11,27 +15,48 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes, WindowId};
 
 use pty::{ConPty, default_shell};
-use renderer::Renderer;
+use renderer::{
+    ChromeButton, Renderer, TabHit, chrome_button_at, is_title_drag_zone, tab_hit,
+};
 use terminal::{Selection, Terminal};
 
 #[derive(Debug)]
 enum UserEvent {
-    PtyOutput(Vec<u8>),
-    PtyExited,
+    PtyOutput(u64, Vec<u8>),
+    PtyExited(u64),
+}
+
+/// One terminal tab: its own shell process + terminal state.
+struct Tab {
+    id: u64,
+    label: String,
+    term: Terminal,
+    pty: ConPty,
 }
 
 struct AppState {
     window: Arc<Window>,
     renderer: Renderer,
-    term: Terminal,
-    pty: ConPty,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_tab_id: u64,
     clipboard: Option<Clipboard>,
     modifiers: ModifiersState,
     cursor_pos: (f32, f32),
     selecting: bool,
+    last_title_click: Option<Instant>,
+}
+
+impl AppState {
+    fn active_tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+    fn active_tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
 }
 
 struct App {
@@ -51,51 +76,39 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
 
+        // Borderless window (no OS frame): the floating card, header and
+        // caption buttons are drawn by the renderer (SteamIdPatcher style).
         let attrs = WindowAttributes::default()
             .with_title("Eithne")
-            .with_inner_size(LogicalSize::new(1024.0, 640.0));
+            .with_inner_size(LogicalSize::new(1024.0, 640.0))
+            .with_decorations(false)
+            .with_window_icon(load_window_icon());
 
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
                 .expect("Failed to create window"),
         );
+        let initial_size = window.inner_size();
+        pty::apply_card_shape(&window, initial_size.width, initial_size.height, false);
 
         let renderer = Renderer::new(window.clone()).expect("Failed to initialize wgpu renderer");
         let size = window.inner_size();
         let (cols, rows) = renderer.grid_dimensions(size.width, size.height);
-        let term = Terminal::new(cols as usize, rows as usize);
 
-        let (pty, mut reader) =
-            ConPty::spawn(default_shell(), cols, rows).expect("Failed to spawn ConPTY shell");
-
-        let proxy = self.proxy.clone();
-        thread::spawn(move || {
-            let mut buf = [0u8; 16384];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => {
-                        let _ = proxy.send_event(UserEvent::PtyExited);
-                        break;
-                    }
-                    Ok(n) => {
-                        if proxy.send_event(UserEvent::PtyOutput(buf[..n].to_vec())).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        let first = spawn_tab(&self.proxy, 1, cols, rows, "shell 1".to_string());
 
         self.state = Some(AppState {
             window,
             renderer,
-            term,
-            pty,
+            tabs: vec![first],
+            active: 0,
+            next_tab_id: 2,
             clipboard: Clipboard::new().ok(),
             modifiers: ModifiersState::empty(),
             cursor_pos: (0.0, 0.0),
             selecting: false,
+            last_title_click: None,
         });
     }
 
@@ -105,21 +118,40 @@ impl ApplicationHandler<UserEvent> for App {
         };
 
         match event {
-            UserEvent::PtyOutput(bytes) => {
-                state.term.process_bytes(&bytes);
-                for resp in state.term.pending_responses.drain(..) {
-                    state.pty.write_all(&resp);
+            UserEvent::PtyOutput(id, bytes) => {
+                let Some(idx) = state.tabs.iter().position(|t| t.id == id) else {
+                    return;
+                };
+                let (responses, title, title_dirty) = {
+                    let tab = &mut state.tabs[idx];
+                    tab.term.process_bytes(&bytes);
+                    (
+                        std::mem::take(&mut tab.term.pending_responses),
+                        tab.term.title.clone(),
+                        tab.term.title_dirty,
+                    )
+                };
+                for resp in &responses {
+                    state.tabs[idx].pty.write_all(resp);
                 }
-                if state.term.title_dirty {
-                    if !state.term.title.is_empty() {
-                        state.window.set_title(&state.term.title);
+                if title_dirty {
+                    state.tabs[idx].term.title_dirty = false;
+                    if idx == state.active && !title.is_empty() {
+                        state.window.set_title(&title);
                     }
-                    state.term.title_dirty = false;
                 }
                 state.window.request_redraw();
             }
-            UserEvent::PtyExited => {
-                event_loop.exit();
+            UserEvent::PtyExited(id) => {
+                // If the tab is already gone, we closed it ourselves from the
+                // UI and this is just its termination notice — ignore it.
+                if let Some(idx) = state.tabs.iter().position(|t| t.id == id) {
+                    if state.tabs.len() <= 1 {
+                        event_loop.exit();
+                    } else {
+                        close_tab(state, idx);
+                    }
+                }
             }
         }
     }
@@ -140,38 +172,77 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Resized(new_size) => {
                 if new_size.width > 0 && new_size.height > 0 {
+                    pty::apply_card_shape(
+                        &state.window,
+                        new_size.width,
+                        new_size.height,
+                        state.window.is_maximized(),
+                    );
                     state.renderer.resize(new_size.width, new_size.height);
                     let (cols, rows) = state
                         .renderer
                         .grid_dimensions(new_size.width, new_size.height);
-                    if cols as usize != state.term.cols || rows as usize != state.term.rows {
-                        state.term.resize(cols as usize, rows as usize);
-                        state.pty.resize(cols, rows);
+                    for tab in state.tabs.iter_mut() {
+                        if cols as usize != tab.term.cols || rows as usize != tab.term.rows {
+                            tab.term.resize(cols as usize, rows as usize);
+                            tab.pty.resize(cols, rows);
+                        }
                     }
                     state.window.request_redraw();
                 }
             }
             WindowEvent::RedrawRequested => {
-                state.renderer.render(&state.term);
+                let labels: Vec<String> = state.tabs.iter().map(|t| t.label.clone()).collect();
+                let active = state.active;
+                state.renderer.render(
+                    &state.tabs[active].term,
+                    state.cursor_pos.into(),
+                    state.window.is_maximized(),
+                    &labels,
+                    active,
+                );
             }
             WindowEvent::ModifiersChanged(new_mods) => {
                 state.modifiers = new_mods.state();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
-                    handle_key_input(state, &event);
+                    match tab_shortcut(&self.proxy, state, &event) {
+                        TabAction::Exit => event_loop.exit(),
+                        TabAction::Handled => {}
+                        TabAction::None => handle_key_input(state, &event),
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 state.cursor_pos = (position.x as f32, position.y as f32);
+                state
+                    .window
+                    .set_cursor(chrome_cursor(state, position.x as f32, position.y as f32));
+                // Redraw when hovering a caption button (hover disc in shader).
+                let size = state.window.inner_size();
+                if chrome_button_at(
+                    size.width as f32,
+                    state.window.is_maximized(),
+                    position.x as f32,
+                    position.y as f32,
+                )
+                .is_some()
+                {
+                    state.window.request_redraw();
+                }
                 if state.selecting {
+                    let (cols, rows) = (
+                        state.active_tab().term.cols,
+                        state.active_tab().term.rows,
+                    );
                     let cell = state.renderer.pixel_to_cell(
                         state.cursor_pos.0,
                         state.cursor_pos.1,
-                        state.term.cols,
-                        state.term.rows,
+                        cols,
+                        rows,
                     );
-                    if let Some(sel) = state.term.selection.as_mut() {
+                    if let Some(sel) = state.active_tab_mut().term.selection.as_mut() {
                         sel.end = cell;
                     }
                     state.window.request_redraw();
@@ -184,13 +255,68 @@ impl ApplicationHandler<UserEvent> for App {
             } => match button {
                 MouseButton::Left => match btn_state {
                     ElementState::Pressed => {
+                        // Borderless chrome first: caption buttons, then
+                        // resize edges, then header drag / double-click.
+                        let (x, y) = state.cursor_pos;
+                        let size = state.window.inner_size();
+                        let (w, h) = (size.width as f32, size.height as f32);
+                        let maximized = state.window.is_maximized();
+                        if let Some(button) = chrome_button_at(w, maximized, x, y) {
+                            match button {
+                                ChromeButton::Close => event_loop.exit(),
+                                ChromeButton::Minimize => state.window.set_minimized(true),
+                                ChromeButton::ToggleMaximize => {
+                                    state.window.set_maximized(!maximized);
+                                }
+                            }
+                            return;
+                        }
+                        if let Some(dir) = resize_direction_at(w, h, x, y) {
+                            let _ = state.window.drag_resize_window(dir);
+                            return;
+                        }
+                        if let Some(hit) = tab_hit(w, maximized, state.tabs.len(), x, y) {
+                            match hit {
+                                TabHit::Tab(i) => {
+                                    state.active = i;
+                                    state.selecting = false;
+                                }
+                                TabHit::Close(i) => {
+                                    if close_tab(state, i) {
+                                        event_loop.exit();
+                                    }
+                                }
+                                TabHit::New => open_tab(&self.proxy, state),
+                            }
+                            state.window.request_redraw();
+                            return;
+                        }
+                        if is_title_drag_zone(w, maximized, x, y) {
+                            let now = Instant::now();
+                            let double_click = state
+                                .last_title_click
+                                .is_some_and(|t| now.duration_since(t).as_millis() < 450);
+                            if double_click {
+                                state.last_title_click = None;
+                                state.window.set_maximized(!maximized);
+                            } else {
+                                state.last_title_click = Some(now);
+                                let _ = state.window.drag_window();
+                            }
+                            return;
+                        }
+
+                        let (cols, rows) = (
+                            state.active_tab().term.cols,
+                            state.active_tab().term.rows,
+                        );
                         let cell = state.renderer.pixel_to_cell(
                             state.cursor_pos.0,
                             state.cursor_pos.1,
-                            state.term.cols,
-                            state.term.rows,
+                            cols,
+                            rows,
                         );
-                        state.term.selection = Some(Selection {
+                        state.active_tab_mut().term.selection = Some(Selection {
                             start: cell,
                             end: cell,
                         });
@@ -199,16 +325,19 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     ElementState::Released => {
                         state.selecting = false;
-                        if let Some(sel) = state.term.selection {
-                            if sel.start == sel.end {
-                                state.term.selection = None;
-                                state.window.request_redraw();
-                            }
+                        let single_click = state
+                            .active_tab()
+                            .term
+                            .selection
+                            .is_some_and(|sel| sel.start == sel.end);
+                        if single_click {
+                            state.active_tab_mut().term.selection = None;
+                            state.window.request_redraw();
                         }
                     }
                 },
                 MouseButton::Right if btn_state == ElementState::Pressed => {
-                    if state.term.selection.is_some() {
+                    if state.active_tab().term.selection.is_some() {
                         copy_selection(state);
                     } else {
                         paste_clipboard(state);
@@ -224,7 +353,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 };
                 if lines != 0 {
-                    state.term.scroll_view(lines);
+                    state.active_tab_mut().term.scroll_view(lines);
                     state.window.request_redraw();
                 }
             }
@@ -233,13 +362,124 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+fn spawn_tab(
+    proxy: &EventLoopProxy<UserEvent>,
+    id: u64,
+    cols: u16,
+    rows: u16,
+    label: String,
+) -> Tab {
+    let (pty, mut reader) =
+        ConPty::spawn(&default_shell(), cols, rows).expect("Failed to spawn ConPTY shell");
+    let proxy = proxy.clone();
+    thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = proxy.send_event(UserEvent::PtyExited(id));
+                    break;
+                }
+                Ok(n) => {
+                    if proxy
+                        .send_event(UserEvent::PtyOutput(id, buf[..n].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    Tab {
+        id,
+        label,
+        term: Terminal::new(cols as usize, rows as usize),
+        pty,
+    }
+}
+
+fn open_tab(proxy: &EventLoopProxy<UserEvent>, state: &mut AppState) {
+    let size = state.window.inner_size();
+    let (cols, rows) = state.renderer.grid_dimensions(size.width, size.height);
+    let id = state.next_tab_id;
+    state.next_tab_id += 1;
+    let tab = spawn_tab(proxy, id, cols, rows, format!("shell {id}"));
+    state.tabs.push(tab);
+    state.active = state.tabs.len() - 1;
+    state.selecting = false;
+    state.window.request_redraw();
+}
+
+/// Remove a tab. Returns true when that was the last tab (app should exit).
+fn close_tab(state: &mut AppState, idx: usize) -> bool {
+    if idx >= state.tabs.len() {
+        return false;
+    }
+    state.tabs.remove(idx);
+    if state.tabs.is_empty() {
+        return true;
+    }
+    if state.active >= state.tabs.len() {
+        state.active = state.tabs.len() - 1;
+    } else if idx < state.active {
+        state.active -= 1;
+    }
+    state.selecting = false;
+    state.window.request_redraw();
+    false
+}
+
+enum TabAction {
+    None,
+    Handled,
+    Exit,
+}
+
+fn tab_shortcut(
+    proxy: &EventLoopProxy<UserEvent>,
+    state: &mut AppState,
+    event: &KeyEvent,
+) -> TabAction {
+    if !state.modifiers.control_key() {
+        return TabAction::None;
+    }
+    match &event.logical_key {
+        Key::Character(c) if c.eq_ignore_ascii_case("t") => {
+            open_tab(proxy, state);
+            TabAction::Handled
+        }
+        Key::Character(c) if c.eq_ignore_ascii_case("w") => {
+            if close_tab(state, state.active) {
+                TabAction::Exit
+            } else {
+                TabAction::Handled
+            }
+        }
+        Key::Named(NamedKey::Tab) => {
+            let n = state.tabs.len();
+            if n > 1 {
+                state.active = if state.modifiers.shift_key() {
+                    (state.active + n - 1) % n
+                } else {
+                    (state.active + 1) % n
+                };
+                state.selecting = false;
+                state.window.request_redraw();
+            }
+            TabAction::Handled
+        }
+        _ => TabAction::None,
+    }
+}
+
 fn copy_selection(state: &mut AppState) {
-    if let Some(text) = state.term.selected_text() {
+    if let Some(text) = state.active_tab().term.selected_text() {
         if let Some(cb) = state.clipboard.as_mut() {
             let _ = cb.set_text(text);
         }
     }
-    state.term.selection = None;
+    state.active_tab_mut().term.selection = None;
     state.window.request_redraw();
 }
 
@@ -256,12 +496,12 @@ fn paste_clipboard(state: &mut AppState) {
 
     // Normalize CRLF -> CR for ConPTY input
     let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-    if state.term.bracketed_paste {
-        state.pty.write_all(b"\x1b[200~");
-        state.pty.write_all(normalized.as_bytes());
-        state.pty.write_all(b"\x1b[201~");
+    if state.active_tab().term.bracketed_paste {
+        state.active_tab().pty.write_all(b"\x1b[200~");
+        state.active_tab().pty.write_all(normalized.as_bytes());
+        state.active_tab().pty.write_all(b"\x1b[201~");
     } else {
-        state.pty.write_all(normalized.as_bytes());
+        state.active_tab().pty.write_all(normalized.as_bytes());
     }
 }
 
@@ -282,7 +522,7 @@ fn handle_key_input(state: &mut AppState, event: &KeyEvent) {
                 paste_clipboard(state);
                 return;
             }
-            if !shift && ch.eq_ignore_ascii_case("c") && state.term.selection.is_some() {
+            if !shift && ch.eq_ignore_ascii_case("c") && state.active_tab().term.selection.is_some() {
                 copy_selection(state);
                 return;
             }
@@ -293,17 +533,17 @@ fn handle_key_input(state: &mut AppState, event: &KeyEvent) {
         }
     }
 
-    let bytes = encode_key(event, ctrl, shift, alt, state.term.app_cursor_keys);
+    let bytes = encode_key(event, ctrl, shift, alt, state.active_tab().term.app_cursor_keys);
     if !bytes.is_empty() {
-        if state.term.scroll_offset > 0 {
-            state.term.scroll_offset = 0;
+        if state.active_tab().term.scroll_offset > 0 {
+            state.active_tab_mut().term.scroll_offset = 0;
             state.window.request_redraw();
         }
-        if state.term.selection.is_some() {
-            state.term.selection = None;
+        if state.active_tab().term.selection.is_some() {
+            state.active_tab_mut().term.selection = None;
             state.window.request_redraw();
         }
-        state.pty.write_all(&bytes);
+        state.active_tab().pty.write_all(&bytes);
     }
 }
 
@@ -393,6 +633,63 @@ fn encode_key(
     }
 
     out
+}
+
+/// Which window edge/corner is under the cursor (frameless resize grips).
+fn resize_direction_at(width: f32, height: f32, x: f32, y: f32) -> Option<ResizeDirection> {
+    const EDGE: f32 = 10.0;
+    const CORNER: f32 = 18.0;
+    let north = y <= CORNER;
+    let south = y >= height - CORNER;
+    let west = x <= CORNER;
+    let east = x >= width - CORNER;
+    if north && west {
+        Some(ResizeDirection::NorthWest)
+    } else if north && east {
+        Some(ResizeDirection::NorthEast)
+    } else if south && west {
+        Some(ResizeDirection::SouthWest)
+    } else if south && east {
+        Some(ResizeDirection::SouthEast)
+    } else if y <= EDGE {
+        Some(ResizeDirection::North)
+    } else if y >= height - EDGE {
+        Some(ResizeDirection::South)
+    } else if x <= EDGE {
+        Some(ResizeDirection::West)
+    } else if x >= width - EDGE {
+        Some(ResizeDirection::East)
+    } else {
+        None
+    }
+}
+
+fn chrome_cursor(state: &AppState, x: f32, y: f32) -> CursorIcon {
+    let size = state.window.inner_size();
+    let (w, h) = (size.width as f32, size.height as f32);
+    let maximized = state.window.is_maximized();
+    if chrome_button_at(w, maximized, x, y).is_some() {
+        CursorIcon::Pointer
+    } else if tab_hit(w, maximized, state.tabs.len(), x, y).is_some() {
+        CursorIcon::Pointer
+    } else if let Some(dir) = resize_direction_at(w, h, x, y) {
+        CursorIcon::from(dir)
+    } else if is_title_drag_zone(w, maximized, x, y) {
+        CursorIcon::Move
+    } else {
+        CursorIcon::Text
+    }
+}
+
+fn load_window_icon() -> Option<winit::window::Icon> {
+    let img = image::load_from_memory_with_format(
+        include_bytes!("../assets/icon.png"),
+        image::ImageFormat::Png,
+    )
+    .ok()?
+    .to_rgba8();
+    let (w, h) = img.dimensions();
+    winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
 fn main() {

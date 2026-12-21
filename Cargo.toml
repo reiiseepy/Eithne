@@ -8,6 +8,7 @@ description = "A native GPU-accelerated Windows terminal emulator powered by Con
 arboard = "3.4"
 bytemuck = { version = "1.21", features = ["derive"] }
 fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["png"] }
 pollster = "0.4"
 vte = "0.15"
 wgpu = "24"
@@ -17,9 +18,15 @@ winit = "0.30"
 version = "0.59"
 features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ]
+
+[build-dependencies]
+winresource = "0.1"
+

@@ -12,19 +12,28 @@ pub const DEFAULT_BG: [f32; 4] = [0.070, 0.070, 0.105, 1.0]; // #12121b
 pub const DEFAULT_FG: [f32; 4] = [0.804, 0.839, 0.957, 1.0]; // #cdd6f4
 const SELECTION_BG: [f32; 4] = [0.270, 0.278, 0.353, 0.85];
 const CURSOR_COLOR: [f32; 4] = [0.960, 0.878, 0.863, 0.90];
-/// Floating-card frame (modelled on the SteamIdPatcher window): a small
-/// backdrop margin around a sharp-edged card, header strip with title +
-/// caption buttons across the top. When maximised the margin collapses
-/// to 0, like there. Every UI radius is 0 (circles only in the backdrop).
-pub const CARD_MARGIN: f32 = 6.0;
-const PAD_X: f32 = 44.0; // card margin + card padding 26
+/// Floating-card frame (modelled on the SteamIdPatcher window): a backdrop
+/// margin around a sharp-edged frosted panel, header strip with title +
+/// caption buttons across the top. When maximised the margin collapses to
+/// 0, like there. Every UI radius is 0 (circles only in the backdrop).
+///
+/// All layout numbers live here once: Rust hit-testing uses them directly
+/// and the background shader receives them through `Uniforms` (see
+/// `layout_uniforms`), so drawing and hit-testing can never drift apart.
+pub const CARD_MARGIN: f32 = 24.0;
+const PAD_X: f32 = 62.0; // text left inset (spec R2); well is PAD_X-10 wide of it
 const HEADER_H: f32 = 56.0;
-/// Tab bar under the header: pills for each terminal tab + a "+" new-tab button.
+const PAD_BOTTOM: f32 = 54.0;
+/// Tab bar under the header: rectangles for each terminal tab + a square
+/// "+" new-tab button.
 pub const TAB_H: f32 = 28.0;
 pub const TAB_W: f32 = 150.0;
 const TAB_GAP: f32 = 8.0;
-const PAD_TOP: f32 = CARD_MARGIN + HEADER_H + TAB_H + 24.0;
-const PAD_BOTTOM: f32 = 36.0;
+/// Vertical offset of the tab bar below the header.
+const TAB_TOP_GAP: f32 = 4.0;
+/// Horizontal inset of the header/tab content inside the card.
+const CONTENT_INSET: f32 = 26.0;
+const PAD_TOP: f32 = CARD_MARGIN + HEADER_H + TAB_TOP_GAP + TAB_H + 24.0; // 132
 const ATLAS_SIZE: u32 = 1024;
 
 /// Caption buttons in the header (36px circles like SteamIdPatcher's).
@@ -76,7 +85,7 @@ pub enum TabHit {
 
 pub fn tab_bar_y(maximized: bool) -> f32 {
     let margin = if maximized { 0.0 } else { CARD_MARGIN };
-    margin + HEADER_H + 4.0
+    margin + HEADER_H + TAB_TOP_GAP
 }
 
 pub fn tab_hit(width: f32, maximized: bool, tab_count: usize, x: f32, y: f32) -> Option<TabHit> {
@@ -86,7 +95,7 @@ pub fn tab_hit(width: f32, maximized: bool, tab_count: usize, x: f32, y: f32) ->
         return None;
     }
     let margin = if maximized { 0.0 } else { CARD_MARGIN };
-    let start_x = margin + 26.0;
+    let start_x = margin + CONTENT_INSET;
     for i in 0..tab_count {
         let tx = start_x + i as f32 * (TAB_W + TAB_GAP);
         if x >= tx && x <= tx + TAB_W {
@@ -108,7 +117,21 @@ pub fn tab_hit(width: f32, maximized: bool, tab_count: usize, x: f32, y: f32) ->
 struct Uniforms {
     screen_size: [f32; 2],
     mouse_pos: [f32; 2],
-    flags: [f32; 4], // [maximised, active_tab, tab_count, unused]
+    flags: [f32; 4], // [maximised, active_tab, tab_count, scale]
+    layout_a: [f32; 4], // [card_margin, header_h, tab_h, tab_w]
+    layout_b: [f32; 4], // [tab_gap, content_inset, pad_x, pad_top]
+    layout_c: [f32; 4], // [pad_bottom, tab_top_gap, blur_softness, unused]
+}
+
+/// The single source of layout truth: everything the background shader
+/// needs, taken from the Rust constants above. `blur_softness` is the
+/// frosted-glass blur reach in pixels (spec R5; DPI-scaled by caller).
+fn layout_uniforms(scale: f32) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    (
+        [CARD_MARGIN, HEADER_H, TAB_H, TAB_W],
+        [TAB_GAP, CONTENT_INSET, PAD_X, PAD_TOP],
+        [PAD_BOTTOM, TAB_TOP_GAP, 36.0 * scale, 0.0],
+    )
 }
 
 #[repr(C)]
@@ -271,6 +294,7 @@ pub struct Renderer {
     pub cell_w: f32,
     pub cell_h: f32,
     pub baseline: f32,
+    pub scale: f32,
 }
 
 impl Renderer {
@@ -321,10 +345,14 @@ impl Renderer {
             ..Default::default()
         });
 
+        let (layout_a, layout_b, layout_c) = layout_uniforms(scale);
         let uniforms = Uniforms {
             screen_size: [config.width as f32, config.height as f32],
             mouse_pos: [-100.0, -100.0],
-            flags: [0.0, 0.0, 1.0, 0.0],
+            flags: [0.0, 0.0, 1.0, scale],
+            layout_a,
+            layout_b,
+            layout_c,
         };
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("uniforms"),
@@ -542,6 +570,7 @@ impl Renderer {
             cell_w,
             cell_h,
             baseline,
+            scale,
         })
     }
 
@@ -552,10 +581,14 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        let (layout_a, layout_b, layout_c) = layout_uniforms(self.scale);
         let uniforms = Uniforms {
             screen_size: [width as f32, height as f32],
             mouse_pos: [-100.0, -100.0],
-            flags: [0.0, 0.0, 1.0, 0.0],
+            flags: [0.0, 0.0, 1.0, self.scale],
+            layout_a,
+            layout_b,
+            layout_c,
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -584,6 +617,7 @@ impl Renderer {
         active_tab: usize,
     ) {
         // Per-frame uniforms for the glass background (card + tab state).
+        let (layout_a, layout_b, layout_c) = layout_uniforms(self.scale);
         self.queue.write_buffer(
             &self.uniform_buffer,
             0,
@@ -594,8 +628,11 @@ impl Renderer {
                     if maximized { 1.0 } else { 0.0 },
                     active_tab as f32,
                     tab_labels.len() as f32,
-                    0.0,
+                    self.scale,
                 ],
+                layout_a,
+                layout_b,
+                layout_c,
             }),
         );
 
@@ -962,11 +999,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 "#;
 
 /// Full-screen background modelled on the SteamIdPatcher floating card:
-/// borderless window, a rounded card (small transparent margin via window
-/// region clipping, 14px radius, 1px hairline) filled with the "Winter" mesh
-/// gradient (Snow #F8F9FB, Mist Blue #D4E3EF, Powder Blue #AAC4D3,
-/// Slate #607183, Midnight Blue #1B2D47), a dark recessed well behind the
-/// terminal text, and circular caption buttons (— ▢ ✕) in the header.
+/// borderless window, a sharp-cornered frosted panel filled with the
+/// "Winter" mesh gradient (Snow #F8F9FB, Mist Blue #D4E3EF, Powder Blue
+/// #AAC4D3, Slate #607183, Midnight Blue #1B2D47), a dark recessed well
+/// behind the terminal text, and caption buttons (— ▢ ✕) in the header.
 /// Centres must match `chrome_button_centers` above. Values are linear
 /// (the surface is *Srgb), converted from the sRGB palette hexes.
 const GLASS_WGSL: &str = r#"
@@ -974,6 +1010,9 @@ struct Uniforms {
     screen_size: vec2<f32>,
     mouse_pos: vec2<f32>,
     flags: vec4<f32>,
+    layout_a: vec4<f32>,
+    layout_b: vec4<f32>,
+    layout_c: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -1069,7 +1108,8 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     col = mix(col, slate, blob(p, vec2<f32>(size.x * 0.78, size.y * 0.62), m * 0.55) * 0.35);
 
     // Floating card: sharp corners (radius 0), margin 0 when maximised.
-    let margin = mix(6.0, 0.0, maxi);
+    // Layout comes from the shared uniforms (layout_uniforms in Rust).
+    let margin = mix(uniforms.layout_a.x, 0.0, maxi);
     let d = sd_rbox(p - size * 0.5, size * 0.5 - vec2<f32>(margin), 0.0);
     let inside = inv_step(-1.0, 1.0, d);
 
@@ -1085,22 +1125,32 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     let ring = inv_step(0.3, 0.9, abs(d + 0.4));
     out = over(out, vec4<f32>(vec3<f32>(0.02, 0.04, 0.08), ring * 0.18));
 
-    // Dark recessed well behind the terminal text (SteamIdPatcher-style
-    // surface), so light text stays readable over the light mesh.
-    let well_c = vec2<f32>(size.x * 0.5, (98.0 + (size.y - 28.0)) * 0.5);
-    let well_h = vec2<f32>(size.x * 0.5 - 34.0, (size.y - 126.0) * 0.5);
+    // Dark recessed well behind the terminal text: x PAD_X-10..w-PAD_X+10,
+    // y PAD_TOP-12..h-PAD_BOTTOM+10 in both window states (spec R2), so the
+    // text grid never leaves it.
+    let pad_x = uniforms.layout_b.z;
+    let pad_top = uniforms.layout_b.w;
+    let pad_bottom = uniforms.layout_c.x;
+    let well_c = vec2<f32>(size.x * 0.5, (pad_top - 12.0 + size.y - pad_bottom + 10.0) * 0.5);
+    let well_h = vec2<f32>((size.x - 2.0 * (pad_x - 10.0)) * 0.5, (size.y - pad_bottom + 10.0 - (pad_top - 12.0)) * 0.5);
     let wd = sd_rbox(p - well_c, well_h, 0.0);
     out = over(out, vec4<f32>(vec3<f32>(0.008, 0.014, 0.028), inv_step(-1.0, 1.0, wd) * 0.52));
     let wring = inv_step(0.5, 1.3, abs(wd + 0.5));
     out = over(out, vec4<f32>(vec3<f32>(0.6, 0.7, 0.85), wring * 0.16));
 
-    // Tab bar pills + new-tab button (centres match tab_hit in Rust).
-    let tab_cy = margin + 56.0 + 4.0 + 14.0;
-    let tab_start_x = margin + 26.0;
+    // Tab bar rectangles + new-tab button (centres match tab_hit in Rust).
+    let header_h = uniforms.layout_a.y;
+    let tab_h = uniforms.layout_a.z;
+    let tab_w = uniforms.layout_a.w;
+    let tab_gap = uniforms.layout_b.x;
+    let content_inset = uniforms.layout_b.y;
+    let tab_top_gap = uniforms.layout_c.y;
+    let tab_cy = margin + header_h + tab_top_gap + tab_h * 0.5;
+    let tab_start_x = margin + content_inset;
     for (var i = 0u; i < 16u; i++) {
         if (f32(i) >= tab_count) { break; }
-        let tc = vec2<f32>(tab_start_x + f32(i) * 158.0 + 75.0, tab_cy);
-        let td = sd_rbox(p - tc, vec2<f32>(75.0, 14.0), 0.0);
+        let tc = vec2<f32>(tab_start_x + f32(i) * (tab_w + tab_gap) + tab_w * 0.5, tab_cy);
+        let td = sd_rbox(p - tc, vec2<f32>(tab_w * 0.5, tab_h * 0.5), 0.0);
         var fill = vec3<f32>(1.0);
         var fa = 0.18;
         if (f32(i) == active_tab) {
@@ -1111,8 +1161,8 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
         let tring = inv_step(0.5, 1.2, abs(td + 0.5));
         out = over(out, vec4<f32>(vec3<f32>(0.02, 0.04, 0.08), tring * 0.25));
     }
-    let new_c = vec2<f32>(tab_start_x + tab_count * 158.0 + 14.0, tab_cy);
-    let nd = sd_rbox(p - new_c, vec2<f32>(14.0, 14.0), 0.0);
+    let new_c = vec2<f32>(tab_start_x + tab_count * (tab_w + tab_gap) + tab_h * 0.5, tab_cy);
+    let nd = sd_rbox(p - new_c, vec2<f32>(tab_h * 0.5, tab_h * 0.5), 0.0);
     out = over(out, vec4<f32>(
         vec3<f32>(0.01, 0.02, 0.04),
         inv_step(-1.0, 1.0, nd) * 0.88,

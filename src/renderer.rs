@@ -8,10 +8,18 @@ use winit::window::Window;
 
 use crate::terminal::{Terminal, resolve_color};
 
-pub const DEFAULT_BG: [f32; 4] = [0.070, 0.070, 0.105, 1.0]; // #12121b
-pub const DEFAULT_FG: [f32; 4] = [0.804, 0.839, 0.957, 1.0]; // #cdd6f4
-const SELECTION_BG: [f32; 4] = [0.270, 0.278, 0.353, 0.85];
-const CURSOR_COLOR: [f32; 4] = [0.960, 0.878, 0.863, 0.90];
+/// sRGB → linear (the swapchain is *Srgb; shader outputs are linear, so
+/// colours fed from Rust must be converted once, here, or they render
+/// washed out — spec §7). Applied to every colour this file hands to the
+/// GPU: cell fg/bg, cursor, selection, and header/tab text.
+fn lin4(c: [f32; 4]) -> [f32; 4] {
+    [c[0].powf(2.2), c[1].powf(2.2), c[2].powf(2.2), c[3]]
+}
+
+pub const DEFAULT_BG: [f32; 4] = [0.102, 0.071, 0.063, 1.0]; // #1A1210 (well)
+pub const DEFAULT_FG: [f32; 4] = [1.0, 0.957, 0.925, 1.0]; // #FFF4EC
+const SELECTION_BG: [f32; 4] = [0.851, 0.325, 0.118, 0.70]; // #D9531E @70%
+const CURSOR_COLOR: [f32; 4] = [1.0, 0.690, 0.400, 0.90]; // #FFB066
 /// Floating-card frame (modelled on the SteamIdPatcher window): a backdrop
 /// margin around a sharp-edged frosted panel, header strip with title +
 /// caption buttons across the top. When maximised the margin collapses to
@@ -646,15 +654,15 @@ impl Renderer {
                 let cell = &row[c];
                 let x = PAD_X + c as f32 * self.cell_w;
 
-                let mut fg = resolve_color(cell.attrs.fg, DEFAULT_FG, DEFAULT_BG);
-                let mut bg = resolve_color(cell.attrs.bg, DEFAULT_FG, DEFAULT_BG);
+                let mut fg = lin4(resolve_color(cell.attrs.fg, DEFAULT_FG, DEFAULT_BG));
+                let mut bg = lin4(resolve_color(cell.attrs.bg, DEFAULT_FG, DEFAULT_BG));
                 if cell.attrs.inverse {
                     std::mem::swap(&mut fg, &mut bg);
                 }
 
                 let selected = term.selection.is_some_and(|s| s.contains(c, r));
                 if selected {
-                    bg = SELECTION_BG;
+                    bg = lin4(SELECTION_BG);
                 }
 
                 if bg != DEFAULT_BG || selected {
@@ -692,7 +700,7 @@ impl Renderer {
                 size: [self.cell_w.max(2.0), self.cell_h],
                 uv_min: [0.0, 0.0],
                 uv_max: [0.0, 0.0],
-                color: CURSOR_COLOR,
+                color: lin4(CURSOR_COLOR),
                 mode: 0,
                 _pad: [0; 3],
             });
@@ -709,8 +717,8 @@ impl Renderer {
                 }
                 let x = PAD_X + c as f32 * self.cell_w;
 
-                let mut fg = resolve_color(cell.attrs.fg, DEFAULT_FG, DEFAULT_BG);
-                let mut bg = resolve_color(cell.attrs.bg, DEFAULT_FG, DEFAULT_BG);
+                let mut fg = lin4(resolve_color(cell.attrs.fg, DEFAULT_FG, DEFAULT_BG));
+                let mut bg = lin4(resolve_color(cell.attrs.bg, DEFAULT_FG, DEFAULT_BG));
                 if cell.attrs.inverse {
                     std::mem::swap(&mut fg, &mut bg);
                 }
@@ -721,7 +729,7 @@ impl Renderer {
                 let is_cursor_cell =
                     term.cursor_visible && term.scroll_offset == 0 && r == term.cursor_y && c == term.cursor_x;
                 if is_cursor_cell {
-                    fg = DEFAULT_BG;
+                    fg = lin4(DEFAULT_BG);
                 }
 
                 let glyph = self
@@ -747,18 +755,18 @@ impl Renderer {
         }
 
         // Header text (SteamIdPatcher style): bold-ish title left, muted
-        // subtitle under it. Dark navy on the light mesh header.
+        // subtitle under it. White on the dark header tint band (spec R3).
         {
             let margin = if maximized { 0.0 } else { CARD_MARGIN };
-            let title_x = margin + 26.0;
+            let title_x = margin + CONTENT_INSET;
             let title_top = margin + 7.0;
             let subtitle_top = title_top + self.cell_h * 1.08;
             let texts: [(&str, f32, [f32; 4]); 2] = [
-                ("eithne", title_x, [0.005, 0.017, 0.046, 1.0]),
+                ("eithne", title_x, lin4([1.0, 1.0, 1.0, 1.0])),
                 (
                     "personalized shell",
                     title_x,
-                    [0.056, 0.119, 0.208, 0.95],
+                    lin4([0.91, 0.91, 0.92, 0.95]),
                 ),
             ];
             let tops = [title_top, subtitle_top];
@@ -820,9 +828,9 @@ impl Renderer {
             for (i, label) in tab_labels.iter().enumerate() {
                 let tx = start_x + i as f32 * (TAB_W + TAB_GAP);
                 let fg = if i == active_tab {
-                    [0.85, 0.90, 0.96, 1.0]
+                    lin4([0.102, 0.071, 0.063, 1.0]) // #1A1210 on orange
                 } else {
-                    [0.005, 0.017, 0.046, 0.95]
+                    lin4([1.0, 1.0, 1.0, 1.0]) // white on white@14%
                 };
                 draw_text(&mut instances, label, tx + 14.0, fg);
                 draw_text(&mut instances, "x", tx + TAB_W - 24.0, fg);
@@ -832,7 +840,7 @@ impl Renderer {
                 &mut instances,
                 "+",
                 new_x + TAB_H / 2.0 - self.cell_w / 2.0,
-                [0.85, 0.90, 0.96, 1.0],
+                lin4([1.0, 1.0, 1.0, 1.0]),
             );
         }
 
@@ -876,9 +884,11 @@ impl Renderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.008,
-                            g: 0.014,
-                            b: 0.030,
+                            // Backdrop bottom #9C837A, linearised (barely
+                            // visible: the bg pass paints over everything).
+                            r: 0.340,
+                            g: 0.230,
+                            b: 0.198,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -1083,7 +1093,7 @@ fn draw_button(p: vec2<f32>, c: vec2<f32>, kind: u32, _mouse: vec2<f32>) -> vec4
         let d2 = sd_seg(p, c + vec2<f32>(-4.6, 4.6), c + vec2<f32>(4.6, -4.6));
         g = inv_step(0.4, 1.3, min(d1, d2));
     }
-    acc = over(acc, vec4<f32>(vec3<f32>(0.005, 0.017, 0.046), g * 0.95));
+    acc = over(acc, vec4<f32>(vec3<f32>(1.0), g * 0.95));
     return acc;
 }
 
@@ -1184,17 +1194,30 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     let well_c = vec2<f32>(size.x * 0.5, (pad_top - 12.0 + size.y - pad_bottom + 10.0) * 0.5);
     let well_h = vec2<f32>((size.x - 2.0 * (pad_x - 10.0)) * 0.5, (size.y - pad_bottom + 10.0 - (pad_top - 12.0)) * 0.5);
     let wd = sd_rbox(p - well_c, well_h, 0.0);
-    out = over(out, vec4<f32>(vec3<f32>(0.008, 0.014, 0.028), inv_step(-1.0, 1.0, wd) * 0.52));
+    out = over(out, vec4<f32>(lin(vec3<f32>(0.102, 0.071, 0.063)), inv_step(-1.0, 1.0, wd) * 0.62)); // #1A1210 @62%
     let wring = inv_step(0.5, 1.3, abs(wd + 0.5));
-    out = over(out, vec4<f32>(vec3<f32>(0.6, 0.7, 0.85), wring * 0.16));
+    out = over(out, vec4<f32>(vec3<f32>(1.0), wring * 0.16));
 
-    // Tab bar rectangles + new-tab button (centres match tab_hit in Rust).
+    // Dark tint band behind header + tab bar: white text on light taupe
+    // would be unreadable (spec R3).
     let header_h = uniforms.layout_a.y;
     let tab_h = uniforms.layout_a.z;
     let tab_w = uniforms.layout_a.w;
     let tab_gap = uniforms.layout_b.x;
     let content_inset = uniforms.layout_b.y;
     let tab_top_gap = uniforms.layout_c.y;
+    let band_h = header_h + tab_top_gap + tab_h;
+    let band_d = sd_rbox(
+        p - vec2<f32>(size.x * 0.5, margin + band_h * 0.5),
+        vec2<f32>(size.x * 0.5 - margin, band_h * 0.5),
+        0.0,
+    );
+    out = over(out, vec4<f32>(
+        lin(vec3<f32>(0.102, 0.071, 0.063)),
+        inv_step(-1.0, 1.0, band_d) * 0.30 * inside,
+    ));
+
+    // Tab bar rectangles + square new-tab button (match tab_hit in Rust).
     let tab_cy = margin + header_h + tab_top_gap + tab_h * 0.5;
     let tab_start_x = margin + content_inset;
     for (var i = 0u; i < 16u; i++) {
@@ -1202,21 +1225,22 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
         let tc = vec2<f32>(tab_start_x + f32(i) * (tab_w + tab_gap) + tab_w * 0.5, tab_cy);
         let td = sd_rbox(p - tc, vec2<f32>(tab_w * 0.5, tab_h * 0.5), 0.0);
         var fill = vec3<f32>(1.0);
-        var fa = 0.18;
+        var fa = 0.14; // inactive: white at 14%
+        var ring_a = 0.45;
         if (f32(i) == active_tab) {
-            fill = vec3<f32>(0.01, 0.02, 0.04);
-            fa = 0.88;
+            fill = lin(vec3<f32>(1.0, 0.541, 0.180)); // #FF8A2E
+            fa = 0.95;
+            ring_a = 0.25;
         }
         out = over(out, vec4<f32>(fill, inv_step(-1.0, 1.0, td) * fa));
         let tring = inv_step(0.5, 1.2, abs(td + 0.5));
-        out = over(out, vec4<f32>(vec3<f32>(0.02, 0.04, 0.08), tring * 0.25));
+        out = over(out, vec4<f32>(vec3<f32>(1.0), tring * ring_a));
     }
     let new_c = vec2<f32>(tab_start_x + tab_count * (tab_w + tab_gap) + tab_h * 0.5, tab_cy);
     let nd = sd_rbox(p - new_c, vec2<f32>(tab_h * 0.5, tab_h * 0.5), 0.0);
-    out = over(out, vec4<f32>(
-        vec3<f32>(0.01, 0.02, 0.04),
-        inv_step(-1.0, 1.0, nd) * 0.88,
-    ));
+    out = over(out, vec4<f32>(vec3<f32>(1.0), inv_step(-1.0, 1.0, nd) * 0.14));
+    let nring = inv_step(0.5, 1.2, abs(nd + 0.5));
+    out = over(out, vec4<f32>(vec3<f32>(1.0), nring * 0.45));
 
     // Caption buttons in the header (centres match chrome_button_centers).
     let close_c = vec2<f32>(size.x - margin - 44.0, margin + 28.0);

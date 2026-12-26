@@ -263,44 +263,6 @@ impl Drop for ConPty {
     }
 }
 
-/// Clip the window to the floating card shape: a rounded rectangle inset
-/// by `CARD_MARGIN`, so everything outside the card (the margin frame) is
-/// genuinely transparent and the desktop shows through. When maximised the
-/// region is removed (square, edge-to-edge), like SteamIdPatcher. Reapply
-/// on every resize. SetWindowRgn takes ownership of the region on success.
-pub fn apply_card_shape(window: &winit::window::Window, width: u32, height: u32, maximized: bool) {
-    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
-    use winit::raw_window_handle::{HasRawWindowHandle, RawWindowHandle};
-
-    let Ok(RawWindowHandle::Win32(win32)) = window.raw_window_handle() else {
-        return;
-    };
-    let hwnd = win32.hwnd.get() as *mut c_void;
-
-    unsafe {
-        if maximized || width == 0 || height == 0 {
-            SetWindowRgn(hwnd, null_mut(), 1);
-            return;
-        }
-        let m = crate::renderer::CARD_MARGIN as i32;
-        let e = (crate::renderer::CARD_RADIUS * 2.0) as i32;
-        let hrgn = CreateRoundRectRgn(
-            m,
-            m,
-            width as i32 - m + 1,
-            height as i32 - m + 1,
-            e,
-            e,
-        );
-        if hrgn.is_null() {
-            return;
-        }
-        if SetWindowRgn(hwnd, hrgn, 1) == 0 {
-            DeleteObject(hrgn as *mut c_void);
-        }
-    }
-}
-
 /// Picks the shell Eithne starts in its pseudo-console.
 ///
 /// Preference order:

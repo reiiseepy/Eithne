@@ -16,6 +16,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes, WindowId};
 
 use pty::{ConPty, default_shell};
@@ -77,12 +78,14 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
 
-        // Borderless window (no OS frame): the floating card, header and
-        // caption buttons are drawn by the renderer (SteamIdPatcher style).
+        // Borderless sharp-cornered window (no OS frame, no DWM rounding):
+        // the floating card, header and caption buttons are drawn by the
+        // renderer (SteamIdPatcher style).
         let attrs = WindowAttributes::default()
             .with_title("Eithne")
             .with_inner_size(LogicalSize::new(1024.0, 640.0))
             .with_decorations(false)
+            .with_corner_preference(CornerPreference::DoNotRound)
             .with_window_icon(load_window_icon());
 
         let window = Arc::new(
@@ -90,8 +93,6 @@ impl ApplicationHandler<UserEvent> for App {
                 .create_window(attrs)
                 .expect("Failed to create window"),
         );
-        let initial_size = window.inner_size();
-        pty::apply_card_shape(&window, initial_size.width, initial_size.height, false);
 
         let renderer = Renderer::new(window.clone()).expect("Failed to initialize wgpu renderer");
         let size = window.inner_size();
@@ -173,12 +174,6 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Resized(new_size) => {
                 if new_size.width > 0 && new_size.height > 0 {
-                    pty::apply_card_shape(
-                        &state.window,
-                        new_size.width,
-                        new_size.height,
-                        state.window.is_maximized(),
-                    );
                     state.renderer.resize(new_size.width, new_size.height);
                     let (cols, rows) = state
                         .renderer

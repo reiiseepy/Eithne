@@ -13,13 +13,10 @@ pub const DEFAULT_FG: [f32; 4] = [0.804, 0.839, 0.957, 1.0]; // #cdd6f4
 const SELECTION_BG: [f32; 4] = [0.270, 0.278, 0.353, 0.85];
 const CURSOR_COLOR: [f32; 4] = [0.960, 0.878, 0.863, 0.90];
 /// Floating-card frame (modelled on the SteamIdPatcher window): a small
-/// transparent margin around a rounded card (hairline border), header
-/// strip with title + caption buttons across the top. When maximised the
-/// margin/radius collapse to 0, like there. The margin area itself is
-/// clipped away with SetWindowRgn (see pty::apply_card_shape), so the
-/// desktop shows through outside the card.
+/// backdrop margin around a sharp-edged card, header strip with title +
+/// caption buttons across the top. When maximised the margin collapses
+/// to 0, like there. Every UI radius is 0 (circles only in the backdrop).
 pub const CARD_MARGIN: f32 = 6.0;
-pub const CARD_RADIUS: f32 = 14.0;
 const PAD_X: f32 = 44.0; // card margin + card padding 26
 const HEADER_H: f32 = 56.0;
 /// Tab bar under the header: pills for each terminal tab + a "+" new-tab button.
@@ -1033,9 +1030,9 @@ fn draw_button(p: vec2<f32>, c: vec2<f32>, kind: u32, _mouse: vec2<f32>) -> vec4
     var acc = vec4<f32>(0.0);
     var g = 0.0;
     if (kind == 0u) {
-        g = inv_step(-1.0, 1.0, sd_rbox(p - c, vec2<f32>(5.0, 1.4), 1.4));
+        g = inv_step(-1.0, 1.0, sd_rbox(p - c, vec2<f32>(5.0, 1.4), 0.0));
     } else if (kind == 1u) {
-        g = inv_step(0.5, 1.4, abs(sd_rbox(p - c, vec2<f32>(4.6, 4.6), 0.8)));
+        g = inv_step(0.5, 1.4, abs(sd_rbox(p - c, vec2<f32>(4.6, 4.6), 0.0)));
     } else {
         let d1 = sd_seg(p, c + vec2<f32>(-4.6, -4.6), c + vec2<f32>(4.6, 4.6));
         let d2 = sd_seg(p, c + vec2<f32>(-4.6, 4.6), c + vec2<f32>(4.6, -4.6));
@@ -1071,10 +1068,9 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     col = mix(col, midnight, blob(p, vec2<f32>(size.x * 0.06, size.y * 0.98), m * 0.50) * 0.85);
     col = mix(col, slate, blob(p, vec2<f32>(size.x * 0.78, size.y * 0.62), m * 0.55) * 0.35);
 
-    // Floating card: 18px margin, radius 24 (both 0 when maximised).
+    // Floating card: sharp corners (radius 0), margin 0 when maximised.
     let margin = mix(6.0, 0.0, maxi);
-    let radius = mix(14.0, 0.0, maxi);
-    let d = sd_rbox(p - size * 0.5, size * 0.5 - vec2<f32>(margin), radius);
+    let d = sd_rbox(p - size * 0.5, size * 0.5 - vec2<f32>(margin), 0.0);
     let inside = inv_step(-1.0, 1.0, d);
 
     // Outside the card: deepened mesh + soft shadow bleeding from the edge.
@@ -1093,7 +1089,7 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     // surface), so light text stays readable over the light mesh.
     let well_c = vec2<f32>(size.x * 0.5, (98.0 + (size.y - 28.0)) * 0.5);
     let well_h = vec2<f32>(size.x * 0.5 - 34.0, (size.y - 126.0) * 0.5);
-    let wd = sd_rbox(p - well_c, well_h, 16.0);
+    let wd = sd_rbox(p - well_c, well_h, 0.0);
     out = over(out, vec4<f32>(vec3<f32>(0.008, 0.014, 0.028), inv_step(-1.0, 1.0, wd) * 0.52));
     let wring = inv_step(0.5, 1.3, abs(wd + 0.5));
     out = over(out, vec4<f32>(vec3<f32>(0.6, 0.7, 0.85), wring * 0.16));
@@ -1104,7 +1100,7 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     for (var i = 0u; i < 16u; i++) {
         if (f32(i) >= tab_count) { break; }
         let tc = vec2<f32>(tab_start_x + f32(i) * 158.0 + 75.0, tab_cy);
-        let td = sd_rbox(p - tc, vec2<f32>(75.0, 14.0), 14.0);
+        let td = sd_rbox(p - tc, vec2<f32>(75.0, 14.0), 0.0);
         var fill = vec3<f32>(1.0);
         var fa = 0.18;
         if (f32(i) == active_tab) {
@@ -1116,9 +1112,10 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
         out = over(out, vec4<f32>(vec3<f32>(0.02, 0.04, 0.08), tring * 0.25));
     }
     let new_c = vec2<f32>(tab_start_x + tab_count * 158.0 + 14.0, tab_cy);
+    let nd = sd_rbox(p - new_c, vec2<f32>(14.0, 14.0), 0.0);
     out = over(out, vec4<f32>(
         vec3<f32>(0.01, 0.02, 0.04),
-        inv_step(13.0, 14.0, length(p - new_c)) * 0.88,
+        inv_step(-1.0, 1.0, nd) * 0.88,
     ));
 
     // Caption buttons in the header (centres match chrome_button_centers).

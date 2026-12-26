@@ -1043,6 +1043,12 @@ fn over(dst: vec4<f32>, src: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(rgb, a);
 }
 
+fn noise(p: vec2<f32>) -> f32 {
+    // Cheap deterministic hash → [-1, 1], for the panel's faint grain.
+    let n = sin(dot(p, vec2<f32>(127.1, 311.7)) * 43758.5453);
+    return fract(n) * 2.0 - 1.0;
+}
+
 fn sd_rbox(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
     let q = abs(p) - b + vec2<f32>(r);
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
@@ -1142,26 +1148,32 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     let tab_count = uniforms.flags.z;
     let mouse = uniforms.mouse_pos;
 
-    // Warm taupe backdrop with glossy orange spheres/rings (spec R4).
-    let col = scene(p, size, 1.5);
-
-    // Floating card: sharp corners (radius 0), margin 0 when maximised.
-    // Layout comes from the shared uniforms (layout_uniforms in Rust).
+    // Sharp panel geometry. Layout comes from the shared uniforms
+    // (layout_uniforms in Rust) — margin 0 when maximised.
     let margin = mix(uniforms.layout_a.x, 0.0, maxi);
     let d = sd_rbox(p - size * 0.5, size * 0.5 - vec2<f32>(margin), 0.0);
     let inside = inv_step(-1.0, 1.0, d);
 
-    // Outside the card: deepened mesh + soft shadow bleeding from the edge.
-    var out = vec4<f32>(col * 0.55, 1.0);
+    // Frosted glass (spec R5): outside the panel the scene is crisp
+    // (softness 1.5); inside it the same scene is rendered blurred
+    // (softness = DPI-scaled blur reach), then given a white tint and
+    // very faint static noise. No extra passes or blur textures.
+    let blur_softness = uniforms.layout_c.z;
+    let crisp = scene(p, size, 1.5);
+    let frosted = scene(p, size, blur_softness);
+    var panel_col = mix(frosted, vec3<f32>(1.0), 0.12);
+    panel_col *= 1.0 + noise(floor(p)) * 0.015;
+
+    var out = vec4<f32>(crisp, 1.0);
+    // Soft outer shadow bleeding from the panel edge.
     let shadow = exp(-max(d, 0.0) * 0.055) * (1.0 - inside) * (1.0 - maxi);
     out = over(out, vec4<f32>(vec3<f32>(0.0), shadow * 0.5));
 
-    // Card interior: mesh gradient, slightly deepened.
-    out = over(out, vec4<f32>(col * 0.85, inside));
+    out = over(out, vec4<f32>(panel_col, inside));
 
-    // Hairline border at the card edge (thin and faint).
+    // Hard 1px border at the card edge (white 45% until the palette pass).
     let ring = inv_step(0.3, 0.9, abs(d + 0.4));
-    out = over(out, vec4<f32>(vec3<f32>(0.02, 0.04, 0.08), ring * 0.18));
+    out = over(out, vec4<f32>(vec3<f32>(1.0), ring * 0.45));
 
     // Dark recessed well behind the terminal text: x PAD_X-10..w-PAD_X+10,
     // y PAD_TOP-12..h-PAD_BOTTOM+10 in both window states (spec R2), so the

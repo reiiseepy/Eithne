@@ -338,11 +338,14 @@ impl Renderer {
             ..Default::default()
         });
 
-        // Transparency route: wgpu surfaces are opaque-only on Windows, so
-        // render offscreen (premultiplied) and present via
-        // UpdateLayeredWindow. Any failure falls back to the opaque HWND
-        // surface + procedural scene — never crash on glass.
-        let no_acrylic = std::env::var_os("EITHNE_NO_ACRYLIC").is_some();
+        // Transparency route (opt-in): wgpu surfaces are opaque-only on
+        // Windows, so layered presentation renders offscreen and presents
+        // via UpdateLayeredWindow. This proved unreliable on the target
+        // machine (blank/white window), so it is now disabled by default;
+        // set EITHNE_LAYERED=1 to experiment. The default path is the
+        // proven opaque HWND surface + procedural scene.
+        let no_acrylic = std::env::var_os("EITHNE_NO_ACRYLIC").is_some()
+            || std::env::var_os("EITHNE_LAYERED").is_none();
         let surface = instance
             .create_surface(window.clone())
             .map_err(|e| format!("create_surface failed: {e}"))?;

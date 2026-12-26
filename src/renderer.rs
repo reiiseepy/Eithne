@@ -128,17 +128,16 @@ struct Uniforms {
     flags: [f32; 4], // [maximised, active_tab, tab_count, scale]
     layout_a: [f32; 4], // [card_margin, header_h, tab_h, tab_w]
     layout_b: [f32; 4], // [tab_gap, content_inset, pad_x, pad_top]
-    layout_c: [f32; 4], // [pad_bottom, tab_top_gap, blur_softness, unused]
+    layout_c: [f32; 4], // [pad_bottom, tab_top_gap, acrylic, unused]
 }
 
 /// The single source of layout truth: everything the background shader
-/// needs, taken from the Rust constants above. `blur_softness` is the
-/// frosted-glass blur reach in pixels (spec R5; DPI-scaled by caller).
-fn layout_uniforms(scale: f32) -> ([f32; 4], [f32; 4], [f32; 4]) {
+/// needs, taken from the Rust constants above.
+fn layout_uniforms(_scale: f32, acrylic: bool) -> ([f32; 4], [f32; 4], [f32; 4]) {
     (
         [CARD_MARGIN, HEADER_H, TAB_H, TAB_W],
         [TAB_GAP, CONTENT_INSET, PAD_X, PAD_TOP],
-        [PAD_BOTTOM, TAB_TOP_GAP, 36.0 * scale, 0.0],
+        [PAD_BOTTOM, TAB_TOP_GAP, if acrylic { 1.0 } else { 0.0 }, 0.0],
     )
 }
 
@@ -303,6 +302,30 @@ pub struct Renderer {
     pub cell_h: f32,
     pub baseline: f32,
     pub scale: f32,
+    /// Offscreen target + staging buffer for layered presentation.
+    offscreen: Option<wgpu::Texture>,
+    staging: Option<wgpu::Buffer>,
+    staged_size: (u32, u32),
+    /// Per-pixel-alpha layered presenter bound to the HWND.
+    presenter: Option<crate::layered::LayeredPresenter>,
+    mode: PresentMode,
+    /// True when rendering premultiplied alpha for layered presentation
+    /// (vs. the opaque fallback path).
+    pub acrylic: bool,
+}
+
+/// Presentation mode. DirectComposition (real DWM acrylic blur) is
+/// unavailable on this machine — `DCompositionCreateDevice2` returns
+/// E_NOINTERFACE on Win11 preview builds — so transparency comes from the
+/// layered-window presenter instead: live see-through over the desktop
+/// (sharp, no DWM blur) with the tint baked into the shader. Any failure
+/// falls back to the opaque HWND surface with the procedural scene.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PresentMode {
+    /// Offscreen render + UpdateLayeredWindow (true per-pixel alpha).
+    Layered,
+    /// Plain wgpu surface, opaque procedural scene.
+    Opaque,
 }
 
 impl Renderer {
@@ -310,17 +333,27 @@ impl Renderer {
         let size = window.inner_size();
         let scale = window.scale_factor() as f32;
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..Default::default()
+        });
+
+        // Transparency route: wgpu surfaces are opaque-only on Windows, so
+        // render offscreen (premultiplied) and present via
+        // UpdateLayeredWindow. Any failure falls back to the opaque HWND
+        // surface + procedural scene — never crash on glass.
+        let no_acrylic = std::env::var_os("EITHNE_NO_ACRYLIC").is_some();
         let surface = instance
-            .create_surface(window)
+            .create_surface(window.clone())
             .map_err(|e| format!("create_surface failed: {e}"))?;
+        let _acrylic = false; // decided after device creation (below)
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
-        .ok_or_else(|| "No suitable GPU adapter found".to_string())?;
+        .map_err(|e| format!("request_adapter failed: {e}"))?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -328,8 +361,8 @@ impl Renderer {
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::default(),
                 memory_hints: Default::default(),
+                trace: wgpu::Trace::Off,
             },
-            None,
         ))
         .map_err(|e| format!("request_device failed: {e}"))?;
 
@@ -338,6 +371,53 @@ impl Renderer {
             .ok_or_else(|| "Surface unsupported by adapter".to_string())?;
         config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&device, &config);
+
+        // Decide presentation mode now that we have a device: layered
+        // (offscreen + UpdateLayeredWindow) unless disabled or it fails.
+        let (mode, acrylic, presenter) = if no_acrylic {
+            (PresentMode::Opaque, false, None)
+        } else {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let hwnd = match window.window_handle() {
+                Ok(h) => match h.as_raw() {
+                    RawWindowHandle::Win32(w) => w.hwnd.get(),
+                    _ => 0,
+                },
+                Err(_) => 0,
+            };
+            match crate::layered::LayeredPresenter::new(hwnd) {
+                Some(p) => {
+                    crate::layered::set_acrylic(hwnd);
+                    (PresentMode::Layered, true, Some(p))
+                }
+                None => (PresentMode::Opaque, false, None),
+            }
+        };
+        let offscreen = (mode == PresentMode::Layered).then(|| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("eithne_offscreen"),
+                size: wgpu::Extent3d {
+                    width: config.width.max(1),
+                    height: config.height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        });
+        let staging = (mode == PresentMode::Layered).then(|| {
+            let pitch = ((config.width.max(1) as usize * 4 + 255) & !255) as u64;
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("eithne_staging"),
+                size: pitch * config.height.max(1) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
 
         let font = load_system_font()?;
         let font_size = (15.0 * scale).round().max(10.0);
@@ -353,7 +433,7 @@ impl Renderer {
             ..Default::default()
         });
 
-        let (layout_a, layout_b, layout_c) = layout_uniforms(scale);
+        let (layout_a, layout_b, layout_c) = layout_uniforms(scale, acrylic);
         let uniforms = Uniforms {
             screen_size: [config.width as f32, config.height as f32],
             mouse_pos: [-100.0, -100.0],
@@ -373,7 +453,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -481,7 +561,13 @@ impl Renderer {
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: config.format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    // Premultiplied (acrylic) or straight (opaque fallback):
+                    // shaders premultiply when acrylic is on (uniform flag).
+                    blend: Some(if acrylic {
+                        wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+                    } else {
+                        wgpu::BlendState::ALPHA_BLENDING
+                    }),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -540,7 +626,25 @@ impl Renderer {
                 entry_point: Some("fs_bg"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: config.format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    // Background pass composites internally (over()), so in
+                    // acrylic mode it must REPLACE; fallback blends over
+                    // the taupe clear colour.
+                    blend: Some(if acrylic {
+                        wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::Zero,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::Zero,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }
+                    } else {
+                        wgpu::BlendState::ALPHA_BLENDING
+                    }),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -579,6 +683,12 @@ impl Renderer {
             cell_h,
             baseline,
             scale,
+            offscreen,
+            staging,
+            staged_size: (0, 0),
+            presenter,
+            mode,
+            acrylic,
         })
     }
 
@@ -589,7 +699,30 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-        let (layout_a, layout_b, layout_c) = layout_uniforms(self.scale);
+        if self.mode == PresentMode::Layered {
+            self.offscreen = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("eithne_offscreen"),
+                size: wgpu::Extent3d {
+                    width: width.max(1),
+                    height: height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }));
+            let pitch = ((width.max(1) as usize * 4 + 255) & !255) as u64;
+            self.staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("eithne_staging"),
+                size: pitch * height.max(1) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let (layout_a, layout_b, layout_c) = layout_uniforms(self.scale, self.acrylic);
         let uniforms = Uniforms {
             screen_size: [width as f32, height as f32],
             mouse_pos: [-100.0, -100.0],
@@ -625,7 +758,7 @@ impl Renderer {
         active_tab: usize,
     ) {
         // Per-frame uniforms for the glass background (card + tab state).
-        let (layout_a, layout_b, layout_c) = layout_uniforms(self.scale);
+        let (layout_a, layout_b, layout_c) = layout_uniforms(self.scale, self.acrylic);
         self.queue.write_buffer(
             &self.uniform_buffer,
             0,
@@ -800,7 +933,7 @@ impl Renderer {
             let margin = if maximized { 0.0 } else { CARD_MARGIN };
             let y0 = tab_bar_y(maximized);
             let top = y0 + (TAB_H - self.cell_h) / 2.0;
-            let start_x = margin + 26.0;
+            let start_x = margin + CONTENT_INSET;
             let mut draw_text = |instances: &mut Vec<QuadInstance>,
                                  text: &str,
                                  mut x: f32,
@@ -833,7 +966,8 @@ impl Renderer {
                     lin4([1.0, 1.0, 1.0, 1.0]) // white on white@14%
                 };
                 draw_text(&mut instances, label, tx + 14.0, fg);
-                draw_text(&mut instances, "x", tx + TAB_W - 24.0, fg);
+                // Centre the "x" in its 26px hit zone (tx+124..tx+150).
+                draw_text(&mut instances, "x", tx + TAB_W - 26.0 + (26.0 - self.cell_w) / 2.0, fg);
             }
             let new_x = start_x + tab_labels.len() as f32 * (TAB_W + TAB_GAP);
             draw_text(
@@ -858,18 +992,32 @@ impl Renderer {
                 .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
         }
 
-        let frame = match self.surface.get_current_texture() {
-            Ok(f) => f,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.config);
-                return;
+        // Acquire the render target: surface frame (opaque) or offscreen
+        // texture (layered presentation reads it back below).
+        let (view_owner, frame) = if self.mode == PresentMode::Layered {
+            match &self.offscreen {
+                Some(tex) => (
+                    tex.create_view(&wgpu::TextureViewDescriptor::default()),
+                    None,
+                ),
+                None => return,
             }
-            Err(_) => return,
+        } else {
+            match self.surface.get_current_texture() {
+                Ok(f) => {
+                    let v = f
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    (v, Some(f))
+                }
+                Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                    self.surface.configure(&self.device, &self.config);
+                    return;
+                }
+                Err(_) => return,
+            }
         };
-
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let view = &view_owner;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -880,16 +1028,14 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("eithne_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            // Backdrop bottom #9C837A, linearised (barely
-                            // visible: the bg pass paints over everything).
-                            r: 0.340,
-                            g: 0.230,
-                            b: 0.198,
-                            a: 1.0,
+                        load: wgpu::LoadOp::Clear(if self.acrylic {
+                            // Transparent: DWM acrylic shows through.
+                            wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+                        } else {
+                            wgpu::Color { r: 0.340, g: 0.230, b: 0.198, a: 1.0 }
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -911,8 +1057,65 @@ impl Renderer {
             }
         }
 
+        if self.mode == PresentMode::Layered {
+            // Copy offscreen -> staging (same encoder, submitted once),
+            // map, and push via UpdateLayeredWindow.
+            let (w, h) = (self.config.width.max(1), self.config.height.max(1));
+            let pitch = ((w as usize * 4 + 255) & !255) as u32;
+            if let (Some(tex), Some(staging)) = (&self.offscreen, &self.staging) {
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(pitch),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.queue.submit(std::iter::once(encoder.finish()));
+                let slice = staging.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+                let _ = self.device.poll(wgpu::PollType::Wait);
+                if let Ok(Ok(())) = rx.recv() {
+                    let presented = {
+                        let data = slice.get_mapped_range();
+                        self.presenter
+                            .as_mut()
+                            .is_some_and(|p| p.present(&data, w, h, pitch as usize))
+                    };
+                    staging.unmap();
+                    if !presented {
+                        // Layered present failed: show the frame on the
+                        // surface instead (opaque fallback, next redraw
+                        // re-renders straight into it via mode switch).
+                        self.mode = PresentMode::Opaque;
+                        self.acrylic = false;
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+
         self.queue.submit(std::iter::once(encoder.finish()));
-        frame.present();
+        if let Some(f) = frame {
+            f.present();
+        }
     }
 }
 
@@ -937,11 +1140,10 @@ fn load_system_font() -> Result<Font, String> {
         r"C:\Windows\Fonts\cour.ttf",
     ];
     for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+        if let Ok(bytes) = std::fs::read(path)
+            && let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
                 return Ok(font);
             }
-        }
     }
     Err("Could not load any monospace font from C:\\Windows\\Fonts".to_string())
 }
@@ -951,6 +1153,9 @@ struct Uniforms {
     screen_size: vec2<f32>,
     mouse_pos: vec2<f32>,
     flags: vec4<f32>,
+    layout_a: vec4<f32>,
+    layout_b: vec4<f32>,
+    layout_c: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -1000,11 +1205,19 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: Instance) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let acrylic = uniforms.layout_c.z > 0.5;
     if (in.mode == 0u) {
+        if (acrylic) {
+            return vec4<f32>(in.color.rgb * in.color.a, in.color.a);
+        }
         return in.color;
     }
     let alpha = textureSample(atlas_tex, atlas_samp, in.uv).r;
-    return vec4<f32>(in.color.rgb, in.color.a * alpha);
+    let a = in.color.a * alpha;
+    if (acrylic) {
+        return vec4<f32>(in.color.rgb * a, a);
+    }
+    return vec4<f32>(in.color.rgb, a);
 }
 "#;
 
@@ -1158,32 +1371,31 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     let tab_count = uniforms.flags.z;
     let mouse = uniforms.mouse_pos;
 
-    // Sharp panel geometry. Layout comes from the shared uniforms
-    // (layout_uniforms in Rust) — margin 0 when maximised.
+    // Panel geometry (4px nearly-sharp corners). Layout comes from the
+    // shared uniforms (layout_uniforms in Rust) — margin 0 when maximised.
     let margin = mix(uniforms.layout_a.x, 0.0, maxi);
-    let d = sd_rbox(p - size * 0.5, size * 0.5 - vec2<f32>(margin), 0.0);
+    let acrylic = uniforms.layout_c.z > 0.5;
+    let d = sd_rbox(p - size * 0.5, size * 0.5 - vec2<f32>(margin), 4.0);
     let inside = inv_step(-1.0, 1.0, d);
 
-    // Frosted glass (spec R5): outside the panel the scene is crisp
-    // (softness 1.5); inside it the same scene is rendered blurred
-    // (softness = DPI-scaled blur reach), then given a white tint and
-    // very faint static noise. No extra passes or blur textures.
-    let blur_softness = uniforms.layout_c.z;
+    // Real acrylic: outside the panel is fully transparent (DWM blurs the
+    // live desktop behind it); inside is a dark frosted tint over that
+    // blur. Opaque fallback keeps the procedural warm scene.
     let crisp = scene(p, size, 1.5);
-    let frosted = scene(p, size, blur_softness);
-    var panel_col = mix(frosted, vec3<f32>(1.0), 0.12);
-    panel_col *= 1.0 + noise(floor(p)) * 0.015;
-
-    var out = vec4<f32>(crisp, 1.0);
-    // Soft outer shadow bleeding from the panel edge.
-    let shadow = exp(-max(d, 0.0) * 0.055) * (1.0 - inside) * (1.0 - maxi);
-    out = over(out, vec4<f32>(vec3<f32>(0.0), shadow * 0.5));
-
-    out = over(out, vec4<f32>(panel_col, inside));
-
-    // Hard 1px border at the card edge (white 45% until the palette pass).
-    let ring = inv_step(0.3, 0.9, abs(d + 0.4));
-    out = over(out, vec4<f32>(vec3<f32>(1.0), ring * 0.45));
+    var out = select(vec4<f32>(crisp, 1.0), vec4<f32>(0.0), acrylic);
+    if (!acrylic) {
+        let shadow = exp(-max(d, 0.0) * 0.055) * (1.0 - inside) * (1.0 - maxi);
+        out = over(out, vec4<f32>(vec3<f32>(0.0), shadow * 0.5));
+        var panel_col = mix(crisp, vec3<f32>(1.0), 0.12);
+        panel_col *= 1.0 + noise(floor(p)) * 0.015;
+        out = over(out, vec4<f32>(panel_col, inside));
+    } else {
+        // Medium frost: dark #1A1210 tint at 55% over the live acrylic.
+        out = over(out, vec4<f32>(
+            lin(vec3<f32>(0.102, 0.071, 0.063)),
+            inside * 0.55,
+        ));
+    }
 
     // Dark recessed well behind the terminal text: x PAD_X-10..w-PAD_X+10,
     // y PAD_TOP-12..h-PAD_BOTTOM+10 in both window states (spec R2), so the
@@ -1193,8 +1405,9 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     let pad_bottom = uniforms.layout_c.x;
     let well_c = vec2<f32>(size.x * 0.5, (pad_top - 12.0 + size.y - pad_bottom + 10.0) * 0.5);
     let well_h = vec2<f32>((size.x - 2.0 * (pad_x - 10.0)) * 0.5, (size.y - pad_bottom + 10.0 - (pad_top - 12.0)) * 0.5);
-    let wd = sd_rbox(p - well_c, well_h, 0.0);
-    out = over(out, vec4<f32>(lin(vec3<f32>(0.102, 0.071, 0.063)), inv_step(-1.0, 1.0, wd) * 0.62)); // #1A1210 @62%
+    let wd = sd_rbox(p - well_c, well_h, 4.0);
+    let well_a = select(0.62, 0.70, acrylic);
+    out = over(out, vec4<f32>(lin(vec3<f32>(0.102, 0.071, 0.063)), inv_step(-1.0, 1.0, wd) * well_a)); // #1A1210
     let wring = inv_step(0.5, 1.3, abs(wd + 0.5));
     out = over(out, vec4<f32>(vec3<f32>(1.0), wring * 0.16));
 
@@ -1210,11 +1423,12 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     let band_d = sd_rbox(
         p - vec2<f32>(size.x * 0.5, margin + band_h * 0.5),
         vec2<f32>(size.x * 0.5 - margin, band_h * 0.5),
-        0.0,
+        4.0,
     );
+    let band_a = select(0.30, 0.75, acrylic);
     out = over(out, vec4<f32>(
         lin(vec3<f32>(0.102, 0.071, 0.063)),
-        inv_step(-1.0, 1.0, band_d) * 0.30 * inside,
+        inv_step(-1.0, 1.0, band_d) * band_a * inside,
     ));
 
     // Tab bar rectangles + square new-tab button (match tab_hit in Rust).
@@ -1223,10 +1437,16 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     for (var i = 0u; i < 16u; i++) {
         if (f32(i) >= tab_count) { break; }
         let tc = vec2<f32>(tab_start_x + f32(i) * (tab_w + tab_gap) + tab_w * 0.5, tab_cy);
-        let td = sd_rbox(p - tc, vec2<f32>(tab_w * 0.5, tab_h * 0.5), 0.0);
+        let td = sd_rbox(p - tc, vec2<f32>(tab_w * 0.5, tab_h * 0.5), 4.0);
         var fill = vec3<f32>(1.0);
-        var fa = 0.14; // inactive: white at 14%
+        var fa = 0.14; // inactive fallback: white at 14%
         var ring_a = 0.45;
+        if (acrylic) {
+            // Glass mode: dark fill so white labels pass contrast over
+            // bright wallpaper (audit: white@14% tops out ~3.5:1).
+            fill = lin(vec3<f32>(0.102, 0.071, 0.063));
+            fa = 0.30;
+        }
         if (f32(i) == active_tab) {
             fill = lin(vec3<f32>(1.0, 0.541, 0.180)); // #FF8A2E
             fa = 0.95;
@@ -1237,8 +1457,10 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
         out = over(out, vec4<f32>(vec3<f32>(1.0), tring * ring_a));
     }
     let new_c = vec2<f32>(tab_start_x + tab_count * (tab_w + tab_gap) + tab_h * 0.5, tab_cy);
-    let nd = sd_rbox(p - new_c, vec2<f32>(tab_h * 0.5, tab_h * 0.5), 0.0);
-    out = over(out, vec4<f32>(vec3<f32>(1.0), inv_step(-1.0, 1.0, nd) * 0.14));
+    let nd = sd_rbox(p - new_c, vec2<f32>(tab_h * 0.5, tab_h * 0.5), 4.0);
+    let new_fill = select(vec3<f32>(1.0), lin(vec3<f32>(0.102, 0.071, 0.063)), acrylic);
+    let new_a = select(0.14, 0.30, acrylic);
+    out = over(out, vec4<f32>(new_fill, inv_step(-1.0, 1.0, nd) * new_a));
     let nring = inv_step(0.5, 1.2, abs(nd + 0.5));
     out = over(out, vec4<f32>(vec3<f32>(1.0), nring * 0.45));
 
@@ -1248,6 +1470,14 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     out = over(out, draw_button(p, close_c - vec2<f32>(40.0, 0.0), 1u, mouse));
     out = over(out, draw_button(p, close_c, 2u, mouse));
 
+    // Card border LAST (after the header band it would otherwise erase
+    // the top edge), then premultiply for the composition swapchain.
+    let ring = inv_step(0.3, 0.9, abs(d + 0.4));
+    out = over(out, vec4<f32>(vec3<f32>(1.0), ring * 0.45));
+
+    if (acrylic) {
+        return vec4<f32>(out.rgb * out.a, out.a);
+    }
     return out;
 }
 "#;

@@ -769,12 +769,11 @@ impl Perform for Terminal {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        if params.len() >= 2 && (params[0] == b"0" || params[0] == b"2") {
-            if let Ok(title) = std::str::from_utf8(params[1]) {
+        if params.len() >= 2 && (params[0] == b"0" || params[0] == b"2")
+            && let Ok(title) = std::str::from_utf8(params[1]) {
                 self.title = title.to_string();
                 self.title_dirty = true;
             }
-        }
     }
 }
 

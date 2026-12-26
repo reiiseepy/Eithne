@@ -1,6 +1,7 @@
 // GUI subsystem: without this, Windows allocates a separate console
 // window (hosted by Windows Terminal) for eithne.exe on every launch,
 #![windows_subsystem = "windows"]
+mod layered;
 mod pty;
 mod renderer;
 mod shell;
@@ -16,7 +17,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+use winit::platform::windows::{BackdropType, CornerPreference, WindowAttributesExtWindows};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes, WindowId};
 
 use pty::{ConPty, default_shell};
@@ -85,6 +86,8 @@ impl ApplicationHandler<UserEvent> for App {
             .with_title("Eithne")
             .with_inner_size(LogicalSize::new(1024.0, 640.0))
             .with_decorations(false)
+            .with_transparent(true)
+            .with_system_backdrop(BackdropType::TransientWindow)
             .with_corner_preference(CornerPreference::DoNotRound)
             .with_window_icon(load_window_icon());
 
@@ -470,11 +473,10 @@ fn tab_shortcut(
 }
 
 fn copy_selection(state: &mut AppState) {
-    if let Some(text) = state.active_tab().term.selected_text() {
-        if let Some(cb) = state.clipboard.as_mut() {
+    if let Some(text) = state.active_tab().term.selected_text()
+        && let Some(cb) = state.clipboard.as_mut() {
             let _ = cb.set_text(text);
         }
-    }
     state.active_tab_mut().term.selection = None;
     state.window.request_redraw();
 }
@@ -507,8 +509,8 @@ fn handle_key_input(state: &mut AppState, event: &KeyEvent) {
     let alt = state.modifiers.alt_key();
 
     // Clipboard shortcuts
-    if ctrl {
-        if let Key::Character(c) = &event.logical_key {
+    if ctrl
+        && let Key::Character(c) = &event.logical_key {
             let ch = c.as_str();
             if shift && ch.eq_ignore_ascii_case("c") {
                 copy_selection(state);
@@ -527,7 +529,6 @@ fn handle_key_input(state: &mut AppState, event: &KeyEvent) {
                 return;
             }
         }
-    }
 
     let bytes = encode_key(event, ctrl, shift, alt, state.active_tab().term.app_cursor_keys);
     if !bytes.is_empty() {
@@ -592,8 +593,8 @@ fn encode_key(
                 return out;
             }
         }
-        Key::Character(s) => {
-            if ctrl && s.len() == 1 {
+        Key::Character(s)
+            if ctrl && s.len() == 1 => {
                 let b = s.as_bytes()[0];
                 let ctrl_byte = match b {
                     b'a'..=b'z' => Some(b - b'a' + 1),
@@ -614,7 +615,6 @@ fn encode_key(
                     return out;
                 }
             }
-        }
         _ => {}
     }
 

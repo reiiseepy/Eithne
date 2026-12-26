@@ -174,7 +174,7 @@ impl ConPty {
                 EXTENDED_STARTUPINFO_PRESENT,
                 null(),
                 null(),
-                &mut si.StartupInfo,
+                &si.StartupInfo,
                 &mut pi,
             )
         };
@@ -275,11 +275,10 @@ impl Drop for ConPty {
 ///    next to the exe or in the repo layout (kept for development).
 /// 4. `pwsh.exe` / `powershell.exe` / `cmd.exe`.
 pub fn default_shell() -> String {
-    if let Ok(custom) = std::env::var("EITHNE_SHELL") {
-        if !custom.trim().is_empty() {
+    if let Ok(custom) = std::env::var("EITHNE_SHELL")
+        && !custom.trim().is_empty() {
             return custom;
         }
-    }
 
     if let Ok(exe) = std::env::current_exe() {
         return format!("\"{}\" --eithne-shell", exe.display());
@@ -307,8 +306,8 @@ pub fn default_shell() -> String {
 
 fn find_eithne_shell_script() -> Option<std::path::PathBuf> {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
             candidates.push(dir.join("eithne_shell.py"));
             candidates.push(dir.join("windows").join("eithne_shell.py"));
             candidates.push(
@@ -325,7 +324,6 @@ fn find_eithne_shell_script() -> Option<std::path::PathBuf> {
                     .join("eithne_shell.py"),
             );
         }
-    }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("windows").join("eithne_shell.py"));
         candidates.push(cwd.join("shell").join("windows").join("eithne_shell.py"));

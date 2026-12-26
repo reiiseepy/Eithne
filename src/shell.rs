@@ -10,7 +10,7 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
@@ -655,8 +655,8 @@ impl Shell {
             } else {
                 attach_console_stdio(&mut cmd);
             }
-            if let Some(out_path) = &parsed.output_file {
-                if let Ok(fh) = OpenOptions::new()
+            if let Some(out_path) = &parsed.output_file
+                && let Ok(fh) = OpenOptions::new()
                     .write(true)
                     .create(true)
                     .append(parsed.append)
@@ -665,7 +665,6 @@ impl Shell {
                 {
                     cmd.stdout(Stdio::from(fh));
                 }
-            }
             match cmd.spawn() {
                 Ok(mut child) => {
                     if let (Some(input), Some(mut stdin)) = (&data, child.stdin.take()) {

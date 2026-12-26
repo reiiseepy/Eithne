@@ -11,13 +11,14 @@ fontdue = "0.9"
 image = { version = "0.25", default-features = false, features = ["png"] }
 pollster = "0.4"
 vte = "0.15"
-wgpu = "24"
+wgpu = "25"
 winit = "0.30"
 
 [dependencies.windows-sys]
 version = "0.59"
 features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",

@@ -999,12 +999,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 "#;
 
 /// Full-screen background modelled on the SteamIdPatcher floating card:
-/// borderless window, a sharp-cornered frosted panel filled with the
-/// "Winter" mesh gradient (Snow #F8F9FB, Mist Blue #D4E3EF, Powder Blue
-/// #AAC4D3, Slate #607183, Midnight Blue #1B2D47), a dark recessed well
-/// behind the terminal text, and caption buttons (— ▢ ✕) in the header.
-/// Centres must match `chrome_button_centers` above. Values are linear
-/// (the surface is *Srgb), converted from the sRGB palette hexes.
+/// borderless sharp-cornered window over a warm taupe backdrop with glossy
+/// orange spheres and rings, a frosted glass panel (blurred scene inside),
+/// a dark recessed well behind the terminal text, and caption buttons
+/// (— ▢ ✕) in the header. Centres must match `chrome_button_centers`
+/// above. Values are linear (the surface is *Srgb), converted from the
+/// sRGB palette hexes via `lin()`.
 const GLASS_WGSL: &str = r#"
 struct Uniforms {
     screen_size: vec2<f32>,
@@ -1081,6 +1081,58 @@ fn draw_button(p: vec2<f32>, c: vec2<f32>, kind: u32, _mouse: vec2<f32>) -> vec4
     return acc;
 }
 
+fn lin(hex: vec3<f32>) -> vec3<f32> {
+    // hex holds sRGB 0..1 components; convert to linear for the *Srgb surface.
+    return pow(hex, vec3<f32>(2.2));
+}
+
+fn sphere_col(p: vec2<f32>, c: vec2<f32>, r: f32) -> vec3<f32> {
+    let hi = lin(vec3<f32>(1.0, 0.769, 0.420));       // #FFC46B
+    let body = lin(vec3<f32>(1.0, 0.541, 0.180));     // #FF8A2E
+    let shadow = lin(vec3<f32>(0.851, 0.325, 0.118)); // #D9531E
+
+    let n = p - c;
+    let hl = exp(-dot(n - vec2<f32>(r * 0.38, -r * 0.38), n - vec2<f32>(r * 0.38, -r * 0.38)) / (r * r * 0.55));
+    let shade = clamp(0.5 + (n.x * 0.7 - n.y) / max(r, 1.0), 0.0, 1.0);
+    var col = mix(body, shadow, smoothstep(0.15, 0.85, shade));
+    col = mix(col, hi, clamp(hl * 1.15, 0.0, 1.0));
+    return col;
+}
+
+fn sphere_mask(p: vec2<f32>, c: vec2<f32>, r: f32, softness: f32) -> f32 {
+    return inv_step(r - softness, r + softness, length(p - c));
+}
+
+fn ring(p: vec2<f32>, c: vec2<f32>, r: f32, tube: f32, softness: f32) -> vec3<f32> {
+    let body = lin(vec3<f32>(1.0, 0.541, 0.180));     // #FF8A2E
+    let hi = lin(vec3<f32>(1.0, 0.769, 0.420));       // #FFC46B
+    let d = abs(length(p - c) - r);
+    let mask = inv_step(tube - softness, tube + softness, d);
+    let n = p - c;
+    let hl = exp(-dot(n - vec2<f32>(r * 0.38, -r * 0.38), n - vec2<f32>(r * 0.38, -r * 0.38)) / (r * r * 0.55));
+    return mix(body, hi, clamp(hl * 1.1, 0.0, 1.0)) * mask;
+}
+
+/// The whole warm backdrop: taupe gradient + orange spheres and rings.
+/// Positions are fractions of window size; radii are fractions of height.
+/// `softness` feathers every shape edge (1.5 crisp outside the panel,
+/// scaled blur reach inside it — see fs_bg).
+fn scene(p: vec2<f32>, size: vec2<f32>, softness: f32) -> vec3<f32> {
+    let t = p.y / max(size.y, 1.0);
+    let col_tl = lin(vec3<f32>(0.725, 0.706, 0.682)); // #B9B4AE
+    let col_bot = lin(vec3<f32>(0.612, 0.514, 0.478)); // #9C837A
+    var col = mix(col_tl, col_bot, smoothstep(0.05, 1.0, t));
+
+    let h = max(size.y, 1.0);
+    col = mix(col, sphere_col(p, vec2<f32>(size.x * 0.80, size.y * 0.02), h * 0.32), sphere_mask(p, vec2<f32>(size.x * 0.80, size.y * 0.02), h * 0.32, softness));
+    col = mix(col, sphere_col(p, vec2<f32>(size.x * 0.10, size.y * 0.92), h * 0.24), sphere_mask(p, vec2<f32>(size.x * 0.10, size.y * 0.92), h * 0.24, softness));
+    col = mix(col, sphere_col(p, vec2<f32>(size.x * 0.07, size.y * 0.50), h * 0.06), sphere_mask(p, vec2<f32>(size.x * 0.07, size.y * 0.50), h * 0.06, softness));
+    col = mix(col, sphere_col(p, vec2<f32>(size.x * 0.97, size.y * 0.62), h * 0.07), sphere_mask(p, vec2<f32>(size.x * 0.97, size.y * 0.62), h * 0.07, softness));
+    col = mix(col, ring(p, vec2<f32>(size.x * 0.36, size.y * 0.10), h * 0.14, h * 0.035, softness), 0.9);
+    col = mix(col, ring(p, vec2<f32>(size.x * 0.60, size.y * 0.86), h * 0.13, h * 0.035, softness), 0.9);
+    return col;
+}
+
 @fragment
 fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     let size = uniforms.screen_size;
@@ -1089,23 +1141,9 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     let active_tab = uniforms.flags.y;
     let tab_count = uniforms.flags.z;
     let mouse = uniforms.mouse_pos;
-    let m = max(size.x, size.y);
-    let t = p.y / max(size.y, 1.0);
 
-    // Winter mesh gradient (linear values from the palette hexes).
-    let snow = vec3<f32>(0.93, 0.95, 0.97);
-    let mist = vec3<f32>(0.66, 0.77, 0.87);
-    let powder = vec3<f32>(0.41, 0.56, 0.66);
-    let slate = vec3<f32>(0.116, 0.167, 0.233);
-    let midnight = vec3<f32>(0.007, 0.022, 0.060);
-
-    var col = mix(mist, powder, smoothstep(0.0, 0.45, t));
-    col = mix(col, slate, smoothstep(0.35, 0.78, t));
-    col = mix(col, midnight, smoothstep(0.82, 1.05, t) * 0.75);
-    col += snow * blob(p, vec2<f32>(size.x * 0.36, size.y * -0.06), m * 0.55) * 0.35;
-    col += powder * blob(p, vec2<f32>(size.x * 0.88, size.y * 0.10), m * 0.50) * 0.30;
-    col = mix(col, midnight, blob(p, vec2<f32>(size.x * 0.06, size.y * 0.98), m * 0.50) * 0.85);
-    col = mix(col, slate, blob(p, vec2<f32>(size.x * 0.78, size.y * 0.62), m * 0.55) * 0.35);
+    // Warm taupe backdrop with glossy orange spheres/rings (spec R4).
+    let col = scene(p, size, 1.5);
 
     // Floating card: sharp corners (radius 0), margin 0 when maximised.
     // Layout comes from the shared uniforms (layout_uniforms in Rust).

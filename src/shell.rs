@@ -742,6 +742,9 @@ impl Shell {
             return self.run_background(&parsed, data, line);
         }
 
+        // Update terminal tab title while a foreground command runs.
+        set_osc_title(line);
+
         // Single built-in: run in-process (cd persists).
         if parsed.stages.len() == 1 && Self::is_builtin(&parsed.stages[0][0]) {
             let base = parsed.stages[0][0].clone();
@@ -750,6 +753,7 @@ impl Shell {
             if let Err(e) = Self::emit(&out, &parsed.output_file, parsed.append) {
                 err_write(&format!("eithne: {e}\n"));
             }
+            set_osc_title("eithne");
             return true;
         }
 
@@ -769,6 +773,7 @@ impl Shell {
                     }
                 }
             }
+            set_osc_title("eithne");
             return true;
         }
 
@@ -779,6 +784,7 @@ impl Shell {
             parsed.append,
             false,
         );
+        set_osc_title("eithne");
         true
     }
 
@@ -828,6 +834,10 @@ impl Shell {
     }
 }
 
+fn set_osc_title(title: &str) {
+    out_write(&format!("\x1b]0;{title}\x07"));
+}
+
 fn set_title() {
     #[cfg(windows)]
     {
@@ -836,7 +846,7 @@ fn set_title() {
         unsafe {
             SetConsoleTitleW(title.as_ptr());
         }
-        out_write("\x1b]0;eithne\x07");
+        set_osc_title("eithne");
     }
 }
 

@@ -19,33 +19,28 @@ fn lin4(c: [f32; 4]) -> [f32; 4] {
 pub const DEFAULT_BG: [f32; 4] = [0.110, 0.176, 0.247, 1.0]; // #1C2D3F (Night Teal, matches mesh left)
 pub const DEFAULT_FG: [f32; 4] = [0.961, 0.969, 0.980, 1.0]; // #F5F7FA (Snow)
 const SELECTION_BG: [f32; 4] = [0.333, 0.412, 0.471, 0.70]; // Slate #556978 @70%
-const CURSOR_COLOR: [f32; 4] = [0.831, 0.886, 0.918, 0.90]; // Mist Blue #D4E2EA
-/// Edge-to-edge Winter window (Figma reference): 12px window radius,
-/// separate 40px title/tab bar blended into the mesh (faint hairline
-/// only), pill tabs after the search group, captions top-right, and the
-/// prompt/text directly on the gradient with 20px side padding.
-///
-/// All layout numbers live here once: Rust hit-testing uses them directly
-/// and the background shader receives them through `Uniforms` (see
-/// `layout_uniforms`), so drawing and hit-testing can never drift apart.
+const CURSOR_COLOR: [f32; 4] = [0.961, 0.969, 0.980, 0.95]; // Snow #F5F7FA underline bar
+
+/// Logical-pixel layout constants (multiplied by `scale` everywhere so
+/// rendering and hit-testing match 1:1 across all Windows DPI settings).
 pub const CARD_MARGIN: f32 = 0.0;
-/// Window corner radius (Figma spec: 12px; 0 when maximised).
-pub const CARD_RADIUS: f32 = 12.0;
-const PAD_X: f32 = 20.0; // body padding: 20px sides (Figma spec 16px 20px)
-const HEADER_H: f32 = 40.0; // separate title/tab bar height
-const PAD_BOTTOM: f32 = 16.0;
-/// Tabs: 150x28 frosted pills (6px radius) + a square "+" button.
-pub const TAB_H: f32 = 28.0;
-pub const TAB_W: f32 = 150.0;
-const TAB_GAP: f32 = 6.0;
-/// Left inset of the top-bar content (search icon starts here).
-const CONTENT_INSET: f32 = 16.0;
-/// Width reserved for icon + search label before the first tab.
-const SEARCH_W: f32 = 188.0;
-const PAD_TOP: f32 = HEADER_H + 16.0; // first text row: bar + 16px body padding
+const HEADER_H_L: f32 = 50.0;
+const TAB_H_L: f32 = 30.0;
+const TAB_W_L: f32 = 166.0;
+const TAB_GAP_L: f32 = 8.0;
+const TAB_NEW_W_L: f32 = 28.0;
+const CONTENT_INSET_L: f32 = 22.0;
+const TAB_START_X_L: f32 = 168.0;
+const PAD_X_L: f32 = 28.0;
+const PAD_TOP_L: f32 = HEADER_H_L + 22.0;
+const PAD_BOTTOM_L: f32 = 18.0;
 const ATLAS_SIZE: u32 = 1024;
 
-/// Caption buttons in the header (36px circles like SteamIdPatcher's).
+pub fn header_height(scale: f32) -> f32 {
+    HEADER_H_L * scale
+}
+
+/// Caption buttons in the header (top-right, matching Figma).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChromeButton {
     Minimize,
@@ -53,20 +48,26 @@ pub enum ChromeButton {
     Close,
 }
 
-pub fn chrome_button_centers(width: f32, _maximized: bool) -> [(f32, f32); 3] {
-    let cy = HEADER_H / 2.0;
-    let close_x = width - 20.0;
-    [(close_x - 84.0, cy), (close_x - 52.0, cy), (close_x, cy)]
+pub fn chrome_button_centers(width: f32, _maximized: bool, scale: f32) -> [(f32, f32); 3] {
+    let cy = header_height(scale) * 0.5;
+    let close_x = width - 44.0 * scale;
+    [
+        (close_x - 60.0 * scale, cy),
+        (close_x - 30.0 * scale, cy),
+        (close_x, cy),
+    ]
 }
 
 pub fn chrome_button_at(
     width: f32,
     maximized: bool,
+    scale: f32,
     x: f32,
     y: f32,
 ) -> Option<ChromeButton> {
-    let [min, max, close] = chrome_button_centers(width, maximized);
-    let hit = |c: (f32, f32)| (x - c.0).hypot(y - c.1) <= 18.0;
+    let [min, max, close] = chrome_button_centers(width, maximized, scale);
+    let r = 14.0 * scale;
+    let hit = |c: (f32, f32)| (x - c.0).hypot(y - c.1) <= r;
     if hit(close) {
         Some(ChromeButton::Close)
     } else if hit(max) {
@@ -78,8 +79,8 @@ pub fn chrome_button_at(
     }
 }
 
-pub fn is_title_drag_zone(width: f32, maximized: bool, x: f32, y: f32) -> bool {
-    y <= HEADER_H && chrome_button_at(width, maximized, x, y).is_none()
+pub fn is_title_drag_zone(width: f32, maximized: bool, scale: f32, x: f32, y: f32) -> bool {
+    y <= header_height(scale) && chrome_button_at(width, maximized, scale, x, y).is_none()
 }
 
 /// Hit areas in the tab bar (centres must match `fs_bg` in GLASS_WGSL).
@@ -90,32 +91,43 @@ pub enum TabHit {
     New,
 }
 
-pub fn tab_bar_y(_maximized: bool) -> f32 {
-    (HEADER_H - TAB_H) / 2.0
+pub fn tab_bar_y(_maximized: bool, scale: f32) -> f32 {
+    (HEADER_H_L - TAB_H_L) * 0.5 * scale
 }
 
-/// Left edge of the tab group: after the search label, left-aligned.
-pub fn tab_group_x(_width: f32, _tab_count: usize) -> f32 {
-    CONTENT_INSET + SEARCH_W
+pub fn tab_group_x(scale: f32) -> f32 {
+    TAB_START_X_L * scale
 }
 
-pub fn tab_hit(width: f32, maximized: bool, tab_count: usize, x: f32, y: f32) -> Option<TabHit> {
-    let y0 = tab_bar_y(maximized);
-    if y < y0 || y > y0 + TAB_H {
+pub fn tab_hit(
+    _width: f32,
+    maximized: bool,
+    scale: f32,
+    tab_count: usize,
+    x: f32,
+    y: f32,
+) -> Option<TabHit> {
+    let y0 = tab_bar_y(maximized, scale);
+    let tab_h = TAB_H_L * scale;
+    if y < y0 || y > y0 + tab_h {
         return None;
     }
-    let start_x = tab_group_x(width, tab_count);
+    let start_x = tab_group_x(scale);
+    let tab_w = TAB_W_L * scale;
+    let tab_gap = TAB_GAP_L * scale;
+    let close_zone = 26.0 * scale;
     for i in 0..tab_count {
-        let tx = start_x + i as f32 * (TAB_W + TAB_GAP);
-        if x >= tx && x <= tx + TAB_W {
-            if x >= tx + TAB_W - 26.0 {
+        let tx = start_x + i as f32 * (tab_w + tab_gap);
+        if x >= tx && x <= tx + tab_w {
+            if x >= tx + tab_w - close_zone {
                 return Some(TabHit::Close(i));
             }
             return Some(TabHit::Tab(i));
         }
     }
-    let new_x = start_x + tab_count as f32 * (TAB_W + TAB_GAP);
-    if x >= new_x && x <= new_x + TAB_H {
+    let new_x = start_x + tab_count as f32 * (tab_w + tab_gap);
+    let new_w = TAB_NEW_W_L * scale;
+    if x >= new_x && x <= new_x + new_w {
         return Some(TabHit::New);
     }
     None
@@ -126,19 +138,29 @@ pub fn tab_hit(width: f32, maximized: bool, tab_count: usize, x: f32, y: f32) ->
 struct Uniforms {
     screen_size: [f32; 2],
     mouse_pos: [f32; 2],
-    flags: [f32; 4], // [maximised, active_tab, tab_count, scale]
+    flags: [f32; 4],   // [maximised, active_tab, tab_count, scale]
     layout_a: [f32; 4], // [card_margin, header_h, tab_h, tab_w]
-    layout_b: [f32; 4], // [tab_gap, content_inset, pad_x, pad_top]
-    layout_c: [f32; 4], // [pad_bottom, tab_top_gap, acrylic, unused]
+    layout_b: [f32; 4], // [tab_gap, content_inset, tab_start_x, tab_new_w]
+    layout_c: [f32; 4], // [pad_bottom, close_right_off, acrylic, unused]
 }
 
 /// The single source of layout truth: everything the background shader
-/// needs, taken from the Rust constants above.
-fn layout_uniforms(_scale: f32, acrylic: bool) -> ([f32; 4], [f32; 4], [f32; 4]) {
+/// needs, scaled by `scale` to match physical pixels.
+fn layout_uniforms(scale: f32, acrylic: bool) -> ([f32; 4], [f32; 4], [f32; 4]) {
     (
-        [CARD_MARGIN, HEADER_H, TAB_H, TAB_W],
-        [TAB_GAP, CONTENT_INSET, PAD_X, PAD_TOP],
-        [PAD_BOTTOM, 0.0, if acrylic { 1.0 } else { 0.0 }, 0.0],
+        [CARD_MARGIN, HEADER_H_L * scale, TAB_H_L * scale, TAB_W_L * scale],
+        [
+            TAB_GAP_L * scale,
+            CONTENT_INSET_L * scale,
+            TAB_START_X_L * scale,
+            TAB_NEW_W_L * scale,
+        ],
+        [
+            PAD_BOTTOM_L * scale,
+            44.0 * scale,
+            if acrylic { 1.0 } else { 0.0 },
+            0.0,
+        ],
     )
 }
 
@@ -162,6 +184,7 @@ struct GlyphEntry {
     height: f32,
     xmin: f32,
     ymin: f32,
+    advance: f32,
 }
 
 struct GlyphAtlas {
@@ -169,7 +192,7 @@ struct GlyphAtlas {
     next_x: u32,
     next_y: u32,
     row_height: u32,
-    entries: HashMap<char, GlyphEntry>,
+    entries: HashMap<(u8, char), GlyphEntry>,
 }
 
 impl GlyphAtlas {
@@ -207,11 +230,12 @@ impl GlyphAtlas {
     fn get_or_insert(
         &mut self,
         queue: &wgpu::Queue,
+        font_id: u8,
         font: &Font,
         font_size: f32,
         ch: char,
     ) -> GlyphEntry {
-        if let Some(&entry) = self.entries.get(&ch) {
+        if let Some(&entry) = self.entries.get(&(font_id, ch)) {
             return entry;
         }
 
@@ -227,8 +251,9 @@ impl GlyphAtlas {
                 height: 0.0,
                 xmin: 0.0,
                 ymin: 0.0,
+                advance: metrics.advance_width,
             };
-            self.entries.insert(ch, empty);
+            self.entries.insert((font_id, ch), empty);
             return empty;
         }
 
@@ -275,11 +300,12 @@ impl GlyphAtlas {
             height: h as f32,
             xmin: metrics.xmin as f32,
             ymin: metrics.ymin as f32,
+            advance: metrics.advance_width,
         };
 
         self.next_x += w + 1;
         self.row_height = self.row_height.max(h);
-        self.entries.insert(ch, entry);
+        self.entries.insert((font_id, ch), entry);
         entry
     }
 }
@@ -298,15 +324,17 @@ pub struct Renderer {
     instance_capacity: usize,
     atlas: GlyphAtlas,
     font: Font,
+    ui_font: Font,
     pub font_size: f32,
+    pub ui_font_size: f32,
     pub cell_w: f32,
     pub cell_h: f32,
     pub baseline: f32,
+    pub ui_cap_h: f32,
     pub scale: f32,
     /// Offscreen target + staging buffer for layered presentation.
     offscreen: Option<wgpu::Texture>,
     staging: Option<wgpu::Buffer>,
-    staged_size: (u32, u32),
     /// Per-pixel-alpha layered presenter bound to the HWND.
     presenter: Option<crate::layered::LayeredPresenter>,
     mode: PresentMode,
@@ -424,8 +452,11 @@ impl Renderer {
         });
 
         let font = load_system_font()?;
+        let ui_font = load_ui_font(&font);
         let font_size = (15.0 * scale).round().max(10.0);
+        let ui_font_size = (13.0 * scale).round().max(9.0);
         let (cell_w, cell_h, baseline) = measure_cell(&font, font_size);
+        let ui_cap_h = measure_cap_height(&ui_font, ui_font_size);
 
         let atlas = GlyphAtlas::new(&device);
         let atlas_view = atlas
@@ -682,18 +713,33 @@ impl Renderer {
             instance_capacity,
             atlas,
             font,
+            ui_font,
             font_size,
+            ui_font_size,
             cell_w,
             cell_h,
             baseline,
+            ui_cap_h,
             scale,
             offscreen,
             staging,
-            staged_size: (0, 0),
             presenter,
             mode,
             acrylic,
         })
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = scale;
+        self.font_size = (15.0 * scale).round().max(10.0);
+        self.ui_font_size = (13.0 * scale).round().max(9.0);
+        let (cell_w, cell_h, baseline) = measure_cell(&self.font, self.font_size);
+        let ui_cap_h = measure_cap_height(&self.ui_font, self.ui_font_size);
+        self.cell_w = cell_w;
+        self.cell_h = cell_h;
+        self.baseline = baseline;
+        self.ui_cap_h = ui_cap_h;
+        self.atlas.clear();
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -740,16 +786,21 @@ impl Renderer {
     }
 
     pub fn grid_dimensions(&self, width: u32, height: u32) -> (u16, u16) {
-        let usable_w = (width as f32 - PAD_X * 2.0).max(self.cell_w);
-        let usable_h = (height as f32 - PAD_TOP - PAD_BOTTOM).max(self.cell_h);
+        let pad_x = PAD_X_L * self.scale;
+        let pad_top = PAD_TOP_L * self.scale;
+        let pad_bottom = PAD_BOTTOM_L * self.scale;
+        let usable_w = (width as f32 - pad_x * 2.0).max(self.cell_w);
+        let usable_h = (height as f32 - pad_top - pad_bottom).max(self.cell_h);
         let cols = (usable_w / self.cell_w).floor().max(2.0) as u16;
         let rows = (usable_h / self.cell_h).floor().max(2.0) as u16;
         (cols, rows)
     }
 
     pub fn pixel_to_cell(&self, x: f32, y: f32, cols: usize, rows: usize) -> (usize, usize) {
-        let c = ((x - PAD_X) / self.cell_w).floor().max(0.0) as usize;
-        let r = ((y - PAD_TOP) / self.cell_h).floor().max(0.0) as usize;
+        let pad_x = PAD_X_L * self.scale;
+        let pad_top = PAD_TOP_L * self.scale;
+        let c = ((x - pad_x) / self.cell_w).floor().max(0.0) as usize;
+        let r = ((y - pad_top) / self.cell_h).floor().max(0.0) as usize;
         (c.min(cols.saturating_sub(1)), r.min(rows.saturating_sub(1)))
     }
 
@@ -781,15 +832,17 @@ impl Renderer {
             }),
         );
 
+        let pad_x = PAD_X_L * self.scale;
+        let pad_top = PAD_TOP_L * self.scale;
         let mut instances = Vec::with_capacity(term.cols * term.rows * 2);
 
         // Pass 1: Cell backgrounds & selection highlights.
         for r in 0..term.rows {
             let row = term.visible_row(r);
-            let y = PAD_TOP + r as f32 * self.cell_h;
+            let y = pad_top + r as f32 * self.cell_h;
             for c in 0..term.cols.min(row.len()) {
                 let cell = &row[c];
-                let x = PAD_X + c as f32 * self.cell_w;
+                let x = pad_x + c as f32 * self.cell_w;
 
                 let mut fg = lin4(resolve_color(cell.attrs.fg, DEFAULT_FG, DEFAULT_BG));
                 let mut bg = lin4(resolve_color(cell.attrs.bg, DEFAULT_FG, DEFAULT_BG));
@@ -816,8 +869,8 @@ impl Renderer {
 
                 if cell.attrs.underline {
                     instances.push(QuadInstance {
-                        pos: [x, y + self.cell_h - 2.0],
-                        size: [self.cell_w, 1.5],
+                        pos: [x, y + self.cell_h - (2.0 * self.scale).max(1.5)],
+                        size: [self.cell_w, (1.5 * self.scale).max(1.0)],
                         uv_min: [0.0, 0.0],
                         uv_max: [0.0, 0.0],
                         color: fg,
@@ -828,13 +881,14 @@ impl Renderer {
             }
         }
 
-        // Cursor (only when viewing bottom of scrollback).
+        // Underline bar cursor (Figma reference: crisp 2px horizontal bar).
         if term.cursor_visible && term.scroll_offset == 0 {
-            let cx = PAD_X + term.cursor_x as f32 * self.cell_w;
-            let cy = PAD_TOP + term.cursor_y as f32 * self.cell_h;
+            let cx = pad_x + term.cursor_x as f32 * self.cell_w;
+            let bar_h = (2.0 * self.scale).max(2.0);
+            let cy = pad_top + term.cursor_y as f32 * self.cell_h + self.cell_h - bar_h - 1.0;
             instances.push(QuadInstance {
                 pos: [cx, cy],
-                size: [self.cell_w.max(2.0), self.cell_h],
+                size: [self.cell_w.max(6.0), bar_h],
                 uv_min: [0.0, 0.0],
                 uv_max: [0.0, 0.0],
                 color: lin4(CURSOR_COLOR),
@@ -843,16 +897,16 @@ impl Renderer {
             });
         }
 
-        // Pass 2: Glyphs.
+        // Pass 2: Terminal glyphs (monospace).
         for r in 0..term.rows {
             let row = term.visible_row(r);
-            let y = PAD_TOP + r as f32 * self.cell_h;
+            let y = pad_top + r as f32 * self.cell_h;
             for c in 0..term.cols.min(row.len()) {
                 let cell = &row[c];
                 if cell.ch == ' ' || cell.ch == '\0' {
                     continue;
                 }
-                let x = PAD_X + c as f32 * self.cell_w;
+                let x = pad_x + c as f32 * self.cell_w;
 
                 let mut fg = lin4(resolve_color(cell.attrs.fg, DEFAULT_FG, DEFAULT_BG));
                 let mut bg = lin4(resolve_color(cell.attrs.bg, DEFAULT_FG, DEFAULT_BG));
@@ -863,15 +917,9 @@ impl Renderer {
                     fg[3] *= 0.85;
                 }
 
-                let is_cursor_cell =
-                    term.cursor_visible && term.scroll_offset == 0 && r == term.cursor_y && c == term.cursor_x;
-                if is_cursor_cell {
-                    fg = lin4(DEFAULT_BG);
-                }
-
                 let glyph = self
                     .atlas
-                    .get_or_insert(&self.queue, &self.font, self.font_size, cell.ch);
+                    .get_or_insert(&self.queue, 0, &self.font, self.font_size, cell.ch);
                 if glyph.width == 0.0 || glyph.height == 0.0 {
                     continue;
                 }
@@ -891,62 +939,32 @@ impl Renderer {
             }
         }
 
-        // Search group top-left (Figma): icon drawn in shader at x=16,
-        // "Search..." muted + "| eithne" brighter, starting at x=30.
-        {
-            let title_x = CONTENT_INSET + 14.0;
-            let title_top = (HEADER_H - self.cell_h) / 2.0;
-            let subtitle_top = title_top;
-            let texts: [(&str, f32, [f32; 4]); 2] = [
-                ("Search...", title_x, lin4([0.831, 0.886, 0.918, 0.78])), // Mist @78%
-                (
-                    "| eithne",
-                    title_x + 10.0 * self.cell_w,
-                    lin4([0.961, 0.969, 0.980, 0.92]),
-                ),
-            ];
-            let tops = [title_top, subtitle_top];
-            for (i, (text, start_x, color)) in texts.iter().enumerate() {
-                let top = tops[i];
-                let mut x = *start_x;
-                for ch in text.chars() {
-                    let glyph = self
-                        .atlas
-                        .get_or_insert(&self.queue, &self.font, self.font_size, ch);
-                    if glyph.width > 0.0 && glyph.height > 0.0 {
-                        let gx = (x + glyph.xmin).round();
-                        let gy = (top + self.baseline - glyph.ymin - glyph.height).round();
-                        instances.push(QuadInstance {
-                            pos: [gx, gy],
-                            size: [glyph.width, glyph.height],
-                            uv_min: glyph.uv_min,
-                            uv_max: glyph.uv_max,
-                            color: *color,
-                            mode: 1,
-                            _pad: [0; 3],
-                        });
-                    }
-                    x += self.cell_w;
-                }
-            }
-        }
+        // Proportional UI text baseline centered by cap-height on the header midline.
+        let scale = self.scale;
+        let header_h = header_height(scale);
+        let ui_baseline_y = header_h * 0.5 + self.ui_cap_h * 0.5;
 
-        // Tab pills in the header: labels + close "x" per tab, "+" new-tab.
+        // Top-left Search group (Figma): icon in shader at CONTENT_INSET,
+        // followed by "Search... | eithne" in proportional UI font.
         {
-            let y0 = tab_bar_y(maximized);
-            let top = y0 + (TAB_H - self.cell_h) / 2.0;
-            let start_x = tab_group_x(self.config.width as f32, tab_labels.len());
-            let mut draw_text = |instances: &mut Vec<QuadInstance>,
-                                 text: &str,
-                                 mut x: f32,
-                                 color: [f32; 4]| {
+            let mut x = (CONTENT_INSET_L + 16.0) * scale;
+            let segments: [(&str, [f32; 4]); 3] = [
+                ("Search... ", lin4([0.831, 0.886, 0.918, 0.72])),
+                ("| ", lin4([0.831, 0.886, 0.918, 0.42])),
+                ("eithne", lin4([0.961, 0.969, 0.980, 0.92])),
+            ];
+            for (text, color) in segments {
                 for ch in text.chars() {
-                    let glyph = self
-                        .atlas
-                        .get_or_insert(&self.queue, &self.font, self.font_size, ch);
+                    let glyph = self.atlas.get_or_insert(
+                        &self.queue,
+                        1,
+                        &self.ui_font,
+                        self.ui_font_size,
+                        ch,
+                    );
                     if glyph.width > 0.0 && glyph.height > 0.0 {
                         let gx = (x + glyph.xmin).round();
-                        let gy = (top + self.baseline - glyph.ymin - glyph.height).round();
+                        let gy = (ui_baseline_y - glyph.ymin - glyph.height).round();
                         instances.push(QuadInstance {
                             pos: [gx, gy],
                             size: [glyph.width, glyph.height],
@@ -957,29 +975,87 @@ impl Renderer {
                             _pad: [0; 3],
                         });
                     }
-                    x += self.cell_w;
+                    x += glyph.advance;
                 }
-            };
-            for (i, label) in tab_labels.iter().enumerate() {
-                let tx = start_x + i as f32 * (TAB_W + TAB_GAP);
-                // Figma pills: active = Snow text; inactive = Mist @62%.
-                let fg = if i == active_tab {
-                    lin4([0.961, 0.969, 0.980, 1.0])
-                } else {
-                    lin4([0.831, 0.886, 0.918, 0.62])
-                };
-                // Label starts after the terminal icon drawn in the shader.
-                draw_text(&mut instances, label, tx + 26.0, fg);
-                // Centre the "x" in its 26px hit zone (tx+124..tx+150).
-                draw_text(&mut instances, "x", tx + TAB_W - 26.0 + (26.0 - self.cell_w) / 2.0, fg);
             }
-            let new_x = start_x + tab_labels.len() as f32 * (TAB_W + TAB_GAP);
-            draw_text(
-                &mut instances,
-                "+",
-                new_x + TAB_H / 2.0 - self.cell_w / 2.0,
-                lin4([0.961, 0.969, 0.980, 1.0]),
-            );
+        }
+
+        // Tab labels in proportional UI font (icons & geometric 'x' / '+' are
+        // drawn crisply by GLASS_WGSL). Truncate with "..." if needed.
+        {
+            let start_x = tab_group_x(scale);
+            let tab_w = TAB_W_L * scale;
+            let tab_gap = TAB_GAP_L * scale;
+            let label_offset = 28.0 * scale;
+            let max_label_w = tab_w - label_offset - 26.0 * scale;
+
+            for (i, label) in tab_labels.iter().enumerate() {
+                let tx = start_x + i as f32 * (tab_w + tab_gap);
+                let fg = if i == active_tab {
+                    lin4([0.961, 0.969, 0.980, 0.96])
+                } else {
+                    lin4([0.910, 0.945, 0.965, 0.84])
+                };
+
+                // Measure label width and truncate with "..." if it would hit '×'.
+                let mut glyphs: Vec<(char, GlyphEntry)> = label
+                    .chars()
+                    .map(|ch| {
+                        (
+                            ch,
+                            self.atlas.get_or_insert(
+                                &self.queue,
+                                1,
+                                &self.ui_font,
+                                self.ui_font_size,
+                                ch,
+                            ),
+                        )
+                    })
+                    .collect();
+                let total_w: f32 = glyphs.iter().map(|(_, g)| g.advance).sum();
+                if total_w > max_label_w {
+                    let dot = self.atlas.get_or_insert(
+                        &self.queue,
+                        1,
+                        &self.ui_font,
+                        self.ui_font_size,
+                        '.',
+                    );
+                    let ellipsis_w = dot.advance * 3.0;
+                    let mut acc = 0.0;
+                    let mut keep = 0;
+                    for (_, g) in &glyphs {
+                        if acc + g.advance + ellipsis_w > max_label_w {
+                            break;
+                        }
+                        acc += g.advance;
+                        keep += 1;
+                    }
+                    glyphs.truncate(keep);
+                    glyphs.push(('.', dot));
+                    glyphs.push(('.', dot));
+                    glyphs.push(('.', dot));
+                }
+
+                let mut x = tx + label_offset;
+                for (_, glyph) in glyphs {
+                    if glyph.width > 0.0 && glyph.height > 0.0 {
+                        let gx = (x + glyph.xmin).round();
+                        let gy = (ui_baseline_y - glyph.ymin - glyph.height).round();
+                        instances.push(QuadInstance {
+                            pos: [gx, gy],
+                            size: [glyph.width, glyph.height],
+                            uv_min: glyph.uv_min,
+                            uv_max: glyph.uv_max,
+                            color: fg,
+                            mode: 1,
+                            _pad: [0; 3],
+                        });
+                    }
+                    x += glyph.advance;
+                }
+            }
         }
 
         if instances.len() > self.instance_capacity {
@@ -1123,6 +1199,11 @@ impl Renderer {
     }
 }
 
+fn measure_cap_height(font: &Font, font_size: f32) -> f32 {
+    let m = font.metrics('H', font_size);
+    (m.height as f32).max(font_size * 0.7)
+}
+
 fn measure_cell(font: &Font, font_size: f32) -> (f32, f32, f32) {
     let m = font.metrics('M', font_size);
     let cell_w = m.advance_width.ceil().max(6.0);
@@ -1137,19 +1218,42 @@ fn measure_cell(font: &Font, font_size: f32) -> (f32, f32, f32) {
 }
 
 fn load_system_font() -> Result<Font, String> {
+    let mut candidates: Vec<String> = vec![
+        r"C:\Windows\Fonts\CascadiaMono.ttf".to_string(),
+    ];
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        candidates.push(format!(
+            r"{local_app}\Microsoft\Windows\Fonts\JetBrainsMonoNerdFont-Regular.ttf"
+        ));
+    }
+    candidates.extend([
+        r"C:\Windows\Fonts\consola.ttf".to_string(),
+        r"C:\Windows\Fonts\lucon.ttf".to_string(),
+        r"C:\Windows\Fonts\cour.ttf".to_string(),
+    ]);
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+        {
+            return Ok(font);
+        }
+    }
+    Err("Could not load any monospace font from C:\\Windows\\Fonts".to_string())
+}
+
+fn load_ui_font(fallback: &Font) -> Font {
     let candidates = [
-        r"C:\Windows\Fonts\CascadiaMono.ttf",
-        r"C:\Windows\Fonts\consola.ttf",
-        r"C:\Windows\Fonts\lucon.ttf",
-        r"C:\Windows\Fonts\cour.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
     ];
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path)
-            && let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                return Ok(font);
-            }
+            && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+        {
+            return font;
+        }
     }
-    Err("Could not load any monospace font from C:\\Windows\\Fonts".to_string())
+    fallback.clone()
 }
 
 const SHADER_WGSL: &str = r#"
@@ -1225,12 +1329,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Full-screen background modelled on the reference Winter window:
-/// borderless rounded window, light header strip with a centred white
-/// pill tab and caption buttons, Winter mesh-gradient body, and a
-/// translucent Night Teal scrim behind the terminal text. Centres must
-/// match `chrome_button_centers` / `tab_hit` above. Values are linear
-/// (the surface is *Srgb), converted from sRGB hexes via `lin()`.
+/// Full-screen background matching the Figma Winter Terminal Redesign:
+/// seamless 6-node Winter mesh gradient, no divider line under the header,
+/// frosted dark-tinted tabs (crisp white outline on active tab, subtle
+/// dark frosted fill on inactive tabs + '+' button), geometric icons,
+/// and dark top-right window caption buttons (− □ ×).
 const GLASS_WGSL: &str = r#"
 struct Uniforms {
     screen_size: vec2<f32>,
@@ -1269,10 +1372,10 @@ fn over(dst: vec4<f32>, src: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(rgb, a);
 }
 
-fn noise(p: vec2<f32>) -> f32 {
-    // Cheap deterministic hash → [-1, 1], for the panel's faint grain.
-    let n = sin(dot(p, vec2<f32>(127.1, 311.7)) * 43758.5453);
-    return fract(n) * 2.0 - 1.0;
+fn hash12(p: vec2<f32>) -> f32 {
+    let p3 = fract(vec3<f32>(p.xyx) * 0.1031);
+    let d = p3 + dot(p3, p3.yzx + 33.33);
+    return fract((d.x + d.y) * d.z);
 }
 
 fn sd_rbox(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
@@ -1287,34 +1390,16 @@ fn sd_seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return length(pa - ba * h);
 }
 
-fn blob(p: vec2<f32>, c: vec2<f32>, r: f32) -> f32 {
-    let d = length(p - c) / r;
-    return exp(-d * d * 2.6);
+fn blob_ellip(p: vec2<f32>, c: vec2<f32>, r: vec2<f32>) -> f32 {
+    let d = (p - c) / r;
+    return exp(-dot(d, d) * 2.4);
 }
 
 fn inv_step(edge0: f32, edge1: f32, x: f32) -> f32 {
     return 1.0 - smoothstep(edge0, edge1, x);
 }
 
-fn draw_button(p: vec2<f32>, c: vec2<f32>, kind: u32, _mouse: vec2<f32>) -> vec4<f32> {
-    // Plain default-style caption glyphs: no hover disc, no colour effects.
-    var acc = vec4<f32>(0.0);
-    var g = 0.0;
-    if (kind == 0u) {
-        g = inv_step(-1.0, 1.0, sd_rbox(p - c, vec2<f32>(5.0, 1.4), 0.0));
-    } else if (kind == 1u) {
-        g = inv_step(0.5, 1.4, abs(sd_rbox(p - c, vec2<f32>(4.6, 4.6), 0.0)));
-    } else {
-        let d1 = sd_seg(p, c + vec2<f32>(-4.6, -4.6), c + vec2<f32>(4.6, 4.6));
-        let d2 = sd_seg(p, c + vec2<f32>(-4.6, 4.6), c + vec2<f32>(4.6, -4.6));
-        g = inv_step(0.4, 1.3, min(d1, d2));
-    }
-    acc = over(acc, vec4<f32>(vec3<f32>(1.0), g * 0.95));
-    return acc;
-}
-
 fn lin(hex: vec3<f32>) -> vec3<f32> {
-    // hex holds sRGB 0..1 components; convert to linear for the *Srgb surface.
     return pow(hex, vec3<f32>(2.2));
 }
 
@@ -1322,52 +1407,99 @@ fn sd_circle(p: vec2<f32>, r: f32) -> f32 {
     return length(p) - r;
 }
 
-fn draw_search_icon(p: vec2<f32>, c: vec2<f32>) -> vec4<f32> {
-    // Magnifier: ring + diagonal handle, Mist @78% like the label.
+fn draw_button(p: vec2<f32>, c: vec2<f32>, kind: u32, mouse: vec2<f32>, s: f32) -> vec4<f32> {
     var acc = vec4<f32>(0.0);
-    let lp = p - c;
-    let ring_d = abs(sd_circle(lp, 4.5));
-    acc = over(acc, vec4<f32>(lin(vec3<f32>(0.831, 0.886, 0.918)), inv_step(0.4, 1.2, ring_d) * 0.78));
-    let hd = sd_seg(p, c + vec2<f32>(3.2, 3.2), c + vec2<f32>(6.0, 6.0));
-    acc = over(acc, vec4<f32>(lin(vec3<f32>(0.831, 0.886, 0.918)), inv_step(0.4, 1.2, hd) * 0.78));
+    let hover = inv_step(13.0 * s, 14.0 * s, length(mouse - c));
+    var stroke_col = lin(vec3<f32>(0.10, 0.14, 0.18));
+    var stroke_a = 0.86;
+
+    if (kind == 2u) {
+        let bg_d = sd_rbox(p - c, vec2<f32>(12.0 * s, 12.0 * s), 6.0 * s);
+        acc = over(acc, vec4<f32>(lin(vec3<f32>(0.82, 0.24, 0.28)), inv_step(-0.8, 0.8, bg_d) * hover * 0.88));
+        stroke_col = mix(stroke_col, vec3<f32>(1.0), hover);
+        stroke_a = mix(0.86, 1.0, hover);
+    } else {
+        let bg_d = sd_rbox(p - c, vec2<f32>(12.0 * s, 12.0 * s), 6.0 * s);
+        acc = over(acc, vec4<f32>(vec3<f32>(0.0), inv_step(-0.8, 0.8, bg_d) * hover * 0.08));
+    }
+
+    var g = 0.0;
+    let hw = 4.2 * s;
+    if (kind == 0u) {
+        g = inv_step(0.45 * s, 1.15 * s, sd_seg(p, c - vec2<f32>(hw, 0.0), c + vec2<f32>(hw, 0.0)));
+    } else if (kind == 1u) {
+        let sq = abs(sd_rbox(p - c, vec2<f32>(hw, hw), 0.5 * s));
+        g = inv_step(0.40 * s, 1.15 * s, sq);
+    } else {
+        let d1 = sd_seg(p, c + vec2<f32>(-hw, -hw), c + vec2<f32>(hw, hw));
+        let d2 = sd_seg(p, c + vec2<f32>(-hw, hw), c + vec2<f32>(hw, -hw));
+        g = inv_step(0.40 * s, 1.15 * s, min(d1, d2));
+    }
+    acc = over(acc, vec4<f32>(stroke_col, g * stroke_a));
     return acc;
 }
 
-fn draw_term_icon(p: vec2<f32>, c: vec2<f32>, col: vec3<f32>) -> vec4<f32> {
-    // Tiny terminal glyph: rounded rect outline + ">_" strokes.
+fn draw_search_icon(p: vec2<f32>, c: vec2<f32>, s: f32) -> vec4<f32> {
     var acc = vec4<f32>(0.0);
-    let outline = inv_step(0.4, 1.1, abs(sd_rbox(p - c, vec2<f32>(6.0, 4.5), 1.5)));
-    acc = over(acc, vec4<f32>(col, outline * 0.9));
-    let d1 = sd_seg(p, c + vec2<f32>(-3.2, -1.8), c + vec2<f32>(-0.6, 0.0));
-    let d2 = sd_seg(p, c + vec2<f32>(-0.6, 0.0), c + vec2<f32>(-3.2, 1.8));
-    let d3 = sd_seg(p, c + vec2<f32>(0.4, 1.8), c + vec2<f32>(3.0, 1.8));
-    let g = inv_step(0.3, 1.0, min(min(d1, d2), d3));
-    acc = over(acc, vec4<f32>(col, g * 0.9));
+    let col = lin(vec3<f32>(0.831, 0.886, 0.918));
+    let lp = p - c + vec2<f32>(1.0 * s, 1.0 * s);
+    let ring_d = abs(sd_circle(lp, 4.0 * s));
+    acc = over(acc, vec4<f32>(col, inv_step(0.35 * s, 1.1 * s, ring_d) * 0.72));
+    let hd = sd_seg(p, c + vec2<f32>(1.8 * s, 1.8 * s), c + vec2<f32>(4.8 * s, 4.8 * s));
+    acc = over(acc, vec4<f32>(col, inv_step(0.35 * s, 1.1 * s, hd) * 0.72));
     return acc;
 }
 
-/// Winter 5-stop mesh (exact Figma palette + normalized node blend):
-///   Night Teal #1C2D3F → Slate #556978 → Arctic #95C1D1 → Mist #D4E2EA → Snow #F5F7FA
-/// Nodes (fractions of window size, matching the reference):
-///   Night (0.02, 0.05) · Slate (0.28, 0.85) · Arctic (0.62, 0.62) ·
-///   Mist (0.88, 0.30) · Snow (0.80, 0.45). Weighted by exp(-d²·k) and
-/// normalized — no additive blow-out, white stays a small right pool.
+fn draw_term_icon(p: vec2<f32>, c: vec2<f32>, col: vec3<f32>, alpha: f32, s: f32) -> vec4<f32> {
+    var acc = vec4<f32>(0.0);
+    let outline = inv_step(0.35 * s, 1.0 * s, abs(sd_rbox(p - c, vec2<f32>(5.6 * s, 4.3 * s), 1.4 * s)));
+    acc = over(acc, vec4<f32>(col, outline * alpha));
+    let d1 = sd_seg(p, c + vec2<f32>(-2.8 * s, -1.7 * s), c + vec2<f32>(-0.6 * s, 0.0));
+    let d2 = sd_seg(p, c + vec2<f32>(-0.6 * s, 0.0), c + vec2<f32>(-2.8 * s, 1.7 * s));
+    let d3 = sd_seg(p, c + vec2<f32>(0.4 * s, 1.7 * s), c + vec2<f32>(2.8 * s, 1.7 * s));
+    let g = inv_step(0.3 * s, 0.95 * s, min(min(d1, d2), d3));
+    acc = over(acc, vec4<f32>(col, g * alpha));
+    return acc;
+}
+
+fn draw_close_x(p: vec2<f32>, c: vec2<f32>, col: vec3<f32>, alpha: f32, s: f32) -> vec4<f32> {
+    let hw = 3.0 * s;
+    let d1 = sd_seg(p, c + vec2<f32>(-hw, -hw), c + vec2<f32>(hw, hw));
+    let d2 = sd_seg(p, c + vec2<f32>(-hw, hw), c + vec2<f32>(hw, -hw));
+    let g = inv_step(0.35 * s, 1.0 * s, min(d1, d2));
+    return vec4<f32>(col, g * alpha);
+}
+
+fn draw_plus(p: vec2<f32>, c: vec2<f32>, col: vec3<f32>, alpha: f32, s: f32) -> vec4<f32> {
+    let hw = 4.2 * s;
+    let d1 = sd_seg(p, c - vec2<f32>(hw, 0.0), c + vec2<f32>(hw, 0.0));
+    let d2 = sd_seg(p, c - vec2<f32>(0.0, hw), c + vec2<f32>(0.0, hw));
+    let g = inv_step(0.4 * s, 1.05 * s, min(d1, d2));
+    return vec4<f32>(col, g * alpha);
+}
+
+/// 6-node normalized Winter mesh gradient calibrated to the Figma frame.
 fn scene(p: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
-    let night = lin(vec3<f32>(0.110, 0.176, 0.247)); // #1C2D3F
-    let slate = lin(vec3<f32>(0.333, 0.412, 0.471)); // #556978
-    let arctic = lin(vec3<f32>(0.584, 0.757, 0.820)); // #95C1D1
-    let mist = lin(vec3<f32>(0.831, 0.886, 0.918)); // #D4E2EA
-    let snow = lin(vec3<f32>(0.961, 0.969, 0.980)); // #F5F7FA
+    let uv = p / max(size, vec2<f32>(1.0));
+    let c_night  = lin(vec3<f32>(0.110, 0.176, 0.247)); // #1C2D3F top-left
+    let c_bl     = lin(vec3<f32>(0.251, 0.329, 0.396)); // #405465 bottom-left
+    let c_mid    = lin(vec3<f32>(0.294, 0.380, 0.447)); // #4B6172 mid-left bridge
+    let c_tr     = lin(vec3<f32>(0.557, 0.710, 0.773)); // #8EB5C5 top-right arctic
+    let c_br     = lin(vec3<f32>(0.643, 0.788, 0.847)); // #A4C9D8 bottom-right mist
+    let c_snow   = lin(vec3<f32>(0.933, 0.949, 0.965)); // #EEF2F6 right-center bloom
 
-    let m = max(size.x, size.y);
-    // Weights use aspect-corrected distance so nodes stay round.
-    let w_night = blob(p, vec2<f32>(size.x * 0.02, size.y * 0.05), m * 0.85);
-    let w_slate = blob(p, vec2<f32>(size.x * 0.28, size.y * 0.85), m * 0.80);
-    let w_arctic = blob(p, vec2<f32>(size.x * 0.62, size.y * 0.62), m * 0.80);
-    let w_mist = blob(p, vec2<f32>(size.x * 0.88, size.y * 0.30), m * 0.75);
-    let w_snow = blob(p, vec2<f32>(size.x * 0.80, size.y * 0.45), m * 0.42);
-    let sum = w_night + w_slate + w_arctic + w_mist + w_snow + 0.0001;
-    return (night * w_night + slate * w_slate + arctic * w_arctic + mist * w_mist + snow * w_snow) / sum;
+    let w1 = blob_ellip(uv, vec2<f32>(0.10, 0.12), vec2<f32>(0.36, 0.52));
+    let w2 = blob_ellip(uv, vec2<f32>(0.08, 0.88), vec2<f32>(0.38, 0.58));
+    let w3 = blob_ellip(uv, vec2<f32>(0.38, 0.55), vec2<f32>(0.28, 0.72));
+    let w4 = blob_ellip(uv, vec2<f32>(0.86, 0.00), vec2<f32>(0.44, 0.36));
+    let w5 = blob_ellip(uv, vec2<f32>(0.98, 0.85), vec2<f32>(0.34, 0.58));
+    let w6 = blob_ellip(uv, vec2<f32>(0.73, 0.62), vec2<f32>(0.32, 0.64));
+    let sum = w1 + w2 + w3 + w4 + w5 + w6 + 0.0001;
+    let col = (c_night * w1 + c_bl * w2 + c_mid * w3 + c_tr * w4 + c_br * w5 + c_snow * w6) / sum;
+
+    // Subtle 1-LSB triangular dither to keep the wide gradient band-free.
+    let dither = (hash12(p) - 0.5) * (1.0 / 255.0);
+    return max(col + vec3<f32>(dither), vec3<f32>(0.0));
 }
 
 @fragment
@@ -1377,76 +1509,95 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     let maxi = uniforms.flags.x;
     let active_tab = uniforms.flags.y;
     let tab_count = uniforms.flags.z;
+    let s = max(uniforms.flags.w, 0.5);
     let mouse = uniforms.mouse_pos;
 
-    // Window geometry: 12px radius (0 when maximised), clipped like
-    // CSS overflow:hidden. Margin is 0 (edge-to-edge).
-    let margin = mix(uniforms.layout_a.x, 0.0, maxi);
     let acrylic = uniforms.layout_c.z > 0.5;
-    let win_r = mix(12.0, 0.0, maxi);
+    let margin = mix(uniforms.layout_a.x, 0.0, maxi);
+    let win_r = mix(12.0 * s, 0.0, maxi);
     let d = sd_rbox(p - size * 0.5, size * 0.5 - vec2<f32>(margin), win_r);
-    let inside = inv_step(-1.0, 1.0, d);
+    // In opaque mode, DWM CornerPreference::Round handles corner clipping and
+    // native drop shadow, so render the mesh edge-to-edge with zero corner artifacts.
+    let inside = select(1.0, inv_step(-1.0, 1.0, d), acrylic);
 
-    // Body: Winter mesh gradient edge-to-edge. No well, no scrim — text
-    // sits directly on the mesh (left ~45% stays dark for contrast).
     let mesh = scene(p, size);
-    var out = select(vec4<f32>(vec3<f32>(0.96, 0.97, 0.98), 1.0), vec4<f32>(0.0), acrylic);
-    out = over(out, vec4<f32>(mesh, inside));
+    var out = select(vec4<f32>(mesh, 1.0), vec4<f32>(mesh, inside), acrylic);
 
-    // Light text (Mist/Snow) sits directly on the mesh like the reference
-    // — no scrim. (The prompt reads light-blue on the dark left.)
-
-    // Seamless 40px title/tab bar: same mesh, only a faint hairline at
-    // its bottom edge (no harsh white line).
     let header_h = uniforms.layout_a.y;
-    let bar_line = inv_step(0.4, 1.1, abs(p.y - header_h + 0.5));
-    out = over(out, vec4<f32>(vec3<f32>(1.0), bar_line * 0.08 * inside));
-
-    // Search icon at the left of the bar.
-    let content_inset = uniforms.layout_b.y;
-    out = over(out, draw_search_icon(p, vec2<f32>(content_inset + 6.0, header_h * 0.5)));
-
-    // Frosted tabs (Figma): 6px radius, white@8% fill + faint border;
-    // active is brighter/crisper, inactive dimmed. Terminal icon inside.
     let tab_h = uniforms.layout_a.z;
     let tab_w = uniforms.layout_a.w;
     let tab_gap = uniforms.layout_b.x;
+    let content_inset = uniforms.layout_b.y;
+    let tab_start_x = uniforms.layout_b.z;
+    let tab_new_w = uniforms.layout_b.w;
+    let close_right_off = uniforms.layout_c.y;
     let tab_cy = header_h * 0.5;
-    let tab_start_x = content_inset + 188.0;
+
+    // Search magnifier at top-left.
+    out = over(out, draw_search_icon(p, vec2<f32>(content_inset + 6.0 * s, tab_cy), s));
+
+    // Frosted dark-tinted pill tabs (Figma):
+    // Active tab = darker translucent fill + crisp bright 1px border.
+    // Inactive tabs = subtle dark-frosted fill so white text stays readable over light mesh.
+    let dark_tint = lin(vec3<f32>(0.047, 0.094, 0.149));
+    let snow = lin(vec3<f32>(0.961, 0.969, 0.980));
+    let mist = lin(vec3<f32>(0.880, 0.925, 0.955));
+    let tab_r = 6.0 * s;
+
     for (var i = 0u; i < 16u; i++) {
         if (f32(i) >= tab_count) { break; }
-        let tc = vec2<f32>(tab_start_x + f32(i) * (tab_w + tab_gap) + tab_w * 0.5, tab_cy);
-        let td = sd_rbox(p - tc, vec2<f32>(tab_w * 0.5, tab_h * 0.5), 6.0);
-        var fa = 0.08;
-        var ring_a = 0.16;
-        var icon_col = lin(vec3<f32>(0.831, 0.886, 0.918));
+        let tx = tab_start_x + f32(i) * (tab_w + tab_gap);
+        let tc = vec2<f32>(tx + tab_w * 0.5, tab_cy);
+        let td = sd_rbox(p - tc, vec2<f32>(tab_w * 0.5, tab_h * 0.5), tab_r);
+
+        let hovered = mouse.x >= tx && mouse.x <= tx + tab_w
+            && mouse.y >= tab_cy - tab_h * 0.5 && mouse.y <= tab_cy + tab_h * 0.5;
+        let close_c = vec2<f32>(tx + tab_w - 15.0 * s, tab_cy);
+        let close_hovered = hovered && mouse.x >= tx + tab_w - 26.0 * s;
+
+        var fill_a = select(0.22, 0.30, hovered);
+        var ring_a = select(0.13, 0.24, hovered);
+        var icon_col = mist;
+        var icon_a = 0.78;
+        var x_a = select(0.62, 0.95, close_hovered);
+
         if (f32(i) == active_tab) {
-            fa = 0.14;
+            fill_a = 0.28;
             ring_a = 0.38;
-            icon_col = lin(vec3<f32>(0.961, 0.969, 0.980));
+            icon_col = snow;
+            icon_a = 0.95;
+            x_a = select(0.80, 1.0, close_hovered);
         }
-        out = over(out, vec4<f32>(vec3<f32>(1.0), inv_step(-1.0, 1.0, td) * fa));
-        let tring = inv_step(0.5, 1.2, abs(td + 0.5));
-        out = over(out, vec4<f32>(vec3<f32>(1.0), tring * ring_a));
-        let icon_c = vec2<f32>(tc.x - tab_w * 0.5 + 13.0, tab_cy);
-        out = over(out, draw_term_icon(p, icon_c, icon_col));
+
+        out = over(out, vec4<f32>(dark_tint, inv_step(-0.8, 0.8, td) * fill_a));
+        let tring = inv_step(0.35 * s, 1.05 * s, abs(td + 0.5 * s));
+        out = over(out, vec4<f32>(snow, tring * ring_a));
+
+        let icon_c = vec2<f32>(tx + 16.0 * s, tab_cy);
+        out = over(out, draw_term_icon(p, icon_c, icon_col, icon_a, s));
+        out = over(out, draw_close_x(p, close_c, icon_col, x_a, s));
     }
-    let new_c = vec2<f32>(tab_start_x + tab_count * (tab_w + tab_gap) + tab_h * 0.5, tab_cy);
-    let nd = sd_rbox(p - new_c, vec2<f32>(tab_h * 0.5, tab_h * 0.5), 6.0);
-    out = over(out, vec4<f32>(vec3<f32>(1.0), inv_step(-1.0, 1.0, nd) * 0.08));
-    let nring = inv_step(0.5, 1.2, abs(nd + 0.5));
-    out = over(out, vec4<f32>(vec3<f32>(1.0), nring * 0.16));
 
-    // Caption buttons in the top bar (centres match chrome_button_centers).
-    let close_c = vec2<f32>(size.x - 20.0, header_h * 0.5);
-    out = over(out, draw_button(p, close_c - vec2<f32>(84.0, 0.0), 0u, mouse));
-    out = over(out, draw_button(p, close_c - vec2<f32>(52.0, 0.0), 1u, mouse));
+    // '+' New tab button.
+    let new_x = tab_start_x + tab_count * (tab_w + tab_gap);
+    let new_c = vec2<f32>(new_x + tab_new_w * 0.5, tab_cy);
+    let nd = sd_rbox(p - new_c, vec2<f32>(tab_new_w * 0.5, tab_h * 0.5), tab_r);
+    let new_hovered = mouse.x >= new_x && mouse.x <= new_x + tab_new_w
+        && mouse.y >= tab_cy - tab_h * 0.5 && mouse.y <= tab_cy + tab_h * 0.5;
+    out = over(out, vec4<f32>(dark_tint, inv_step(-0.8, 0.8, nd) * select(0.20, 0.30, new_hovered)));
+    let nring = inv_step(0.35 * s, 1.05 * s, abs(nd + 0.5 * s));
+    out = over(out, vec4<f32>(snow, nring * select(0.13, 0.26, new_hovered)));
+    out = over(out, draw_plus(p, new_c, snow, select(0.84, 1.0, new_hovered), s));
 
-    // Window border LAST: faint dark edge, no light bevel.
-    let ring = inv_step(0.3, 0.9, abs(d + 0.4));
-    out = over(out, vec4<f32>(lin(vec3<f32>(0.110, 0.176, 0.247)), ring * 0.28));
+    // All three caption buttons (− □ ×) matching chrome_button_centers.
+    let close_btn = vec2<f32>(size.x - close_right_off, tab_cy);
+    out = over(out, draw_button(p, close_btn - vec2<f32>(60.0 * s, 0.0), 0u, mouse, s));
+    out = over(out, draw_button(p, close_btn - vec2<f32>(30.0 * s, 0.0), 1u, mouse, s));
+    out = over(out, draw_button(p, close_btn, 2u, mouse, s));
 
     if (acrylic) {
+        let ring = inv_step(0.3, 0.9, abs(d + 0.4));
+        out = over(out, vec4<f32>(lin(vec3<f32>(0.110, 0.176, 0.247)), ring * 0.28));
         return vec4<f32>(out.rgb * out.a, out.a);
     }
     return out;

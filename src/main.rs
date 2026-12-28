@@ -22,7 +22,7 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes, Windo
 
 use pty::{ConPty, default_shell};
 use renderer::{
-    ChromeButton, Renderer, TabHit, chrome_button_at, is_title_drag_zone, tab_hit,
+    ChromeButton, Renderer, TabHit, chrome_button_at, header_height, is_title_drag_zone, tab_hit,
 };
 use terminal::{Selection, Terminal};
 
@@ -49,6 +49,7 @@ struct AppState {
     clipboard: Option<Clipboard>,
     modifiers: ModifiersState,
     cursor_pos: (f32, f32),
+    in_header: bool,
     selecting: bool,
     last_title_click: Option<Instant>,
 }
@@ -79,16 +80,16 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
 
-        // Borderless sharp-cornered window (no OS frame, no DWM rounding):
-        // the floating card, header and caption buttons are drawn by the
-        // renderer (SteamIdPatcher style).
+        // Borderless rounded Winter window (DWM handles 8px corner rounding
+        // and native drop shadow on Win11; renderer draws the seamless
+        // Winter mesh edge-to-edge with frosted tabs and caption icons).
         let attrs = WindowAttributes::default()
             .with_title("Eithne")
-            .with_inner_size(LogicalSize::new(1024.0, 640.0))
+            .with_inner_size(LogicalSize::new(1120.0, 740.0))
             .with_decorations(false)
-            .with_transparent(true)
-            .with_system_backdrop(BackdropType::TransientWindow)
-            .with_corner_preference(CornerPreference::DoNotRound)
+            .with_transparent(false)
+            .with_system_backdrop(BackdropType::None)
+            .with_corner_preference(CornerPreference::Round)
             .with_window_icon(load_window_icon());
 
         let window = Arc::new(
@@ -101,7 +102,7 @@ impl ApplicationHandler<UserEvent> for App {
         let size = window.inner_size();
         let (cols, rows) = renderer.grid_dimensions(size.width, size.height);
 
-        let first = spawn_tab(&self.proxy, 1, cols, rows, "shell 1".to_string());
+        let first = spawn_tab(&self.proxy, 1, cols, rows, "eithne".to_string());
 
         self.state = Some(AppState {
             window,
@@ -112,6 +113,7 @@ impl ApplicationHandler<UserEvent> for App {
             clipboard: Clipboard::new().ok(),
             modifiers: ModifiersState::empty(),
             cursor_pos: (0.0, 0.0),
+            in_header: false,
             selecting: false,
             last_title_click: None,
         });
@@ -141,8 +143,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if title_dirty {
                     state.tabs[idx].term.title_dirty = false;
-                    if idx == state.active && !title.is_empty() {
-                        state.window.set_title(&title);
+                    if !title.is_empty() {
+                        state.tabs[idx].label = title.clone();
+                        if idx == state.active {
+                            state.window.set_title(&title);
+                        }
                     }
                 }
                 state.window.request_redraw();
@@ -174,6 +179,20 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => {
                 event_loop.exit();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                state.renderer.set_scale(scale_factor as f32);
+                let size = state.window.inner_size();
+                if size.width > 0 && size.height > 0 {
+                    let (cols, rows) = state.renderer.grid_dimensions(size.width, size.height);
+                    for tab in state.tabs.iter_mut() {
+                        if cols as usize != tab.term.cols || rows as usize != tab.term.rows {
+                            tab.term.resize(cols as usize, rows as usize);
+                            tab.pty.resize(cols, rows);
+                        }
+                    }
+                }
+                state.window.request_redraw();
             }
             WindowEvent::Resized(new_size) => {
                 if new_size.width > 0 && new_size.height > 0 {
@@ -218,18 +237,13 @@ impl ApplicationHandler<UserEvent> for App {
                 state
                     .window
                     .set_cursor(chrome_cursor(state, position.x as f32, position.y as f32));
-                // Redraw when hovering a caption button (hover disc in shader).
-                let size = state.window.inner_size();
-                if chrome_button_at(
-                    size.width as f32,
-                    state.window.is_maximized(),
-                    position.x as f32,
-                    position.y as f32,
-                )
-                .is_some()
-                {
+                // Redraw while hovering in the header (tabs, +, caption buttons)
+                // or once when leaving so hover highlights clear cleanly.
+                let now_in_header = position.y as f32 <= header_height(state.renderer.scale);
+                if now_in_header || state.in_header {
                     state.window.request_redraw();
                 }
+                state.in_header = now_in_header;
                 if state.selecting {
                     let (cols, rows) = (
                         state.active_tab().term.cols,
@@ -260,7 +274,8 @@ impl ApplicationHandler<UserEvent> for App {
                         let size = state.window.inner_size();
                         let (w, h) = (size.width as f32, size.height as f32);
                         let maximized = state.window.is_maximized();
-                        if let Some(button) = chrome_button_at(w, maximized, x, y) {
+                        let scale = state.renderer.scale;
+                        if let Some(button) = chrome_button_at(w, maximized, scale, x, y) {
                             match button {
                                 ChromeButton::Close => event_loop.exit(),
                                 ChromeButton::Minimize => state.window.set_minimized(true),
@@ -274,7 +289,7 @@ impl ApplicationHandler<UserEvent> for App {
                             let _ = state.window.drag_resize_window(dir);
                             return;
                         }
-                        if let Some(hit) = tab_hit(w, maximized, state.tabs.len(), x, y) {
+                        if let Some(hit) = tab_hit(w, maximized, scale, state.tabs.len(), x, y) {
                             match hit {
                                 TabHit::Tab(i) => {
                                     state.active = i;
@@ -290,7 +305,7 @@ impl ApplicationHandler<UserEvent> for App {
                             state.window.request_redraw();
                             return;
                         }
-                        if is_title_drag_zone(w, maximized, x, y) {
+                        if is_title_drag_zone(w, maximized, scale, x, y) {
                             let now = Instant::now();
                             let double_click = state
                                 .last_title_click
@@ -403,7 +418,7 @@ fn open_tab(proxy: &EventLoopProxy<UserEvent>, state: &mut AppState) {
     let (cols, rows) = state.renderer.grid_dimensions(size.width, size.height);
     let id = state.next_tab_id;
     state.next_tab_id += 1;
-    let tab = spawn_tab(proxy, id, cols, rows, format!("shell {id}"));
+    let tab = spawn_tab(proxy, id, cols, rows, "eithne".to_string());
     state.tabs.push(tab);
     state.active = state.tabs.len() - 1;
     state.selecting = false;
@@ -664,13 +679,14 @@ fn chrome_cursor(state: &AppState, x: f32, y: f32) -> CursorIcon {
     let size = state.window.inner_size();
     let (w, h) = (size.width as f32, size.height as f32);
     let maximized = state.window.is_maximized();
-    if chrome_button_at(w, maximized, x, y).is_some() {
+    let scale = state.renderer.scale;
+    if chrome_button_at(w, maximized, scale, x, y).is_some() {
         CursorIcon::Pointer
-    } else if tab_hit(w, maximized, state.tabs.len(), x, y).is_some() {
+    } else if tab_hit(w, maximized, scale, state.tabs.len(), x, y).is_some() {
         CursorIcon::Pointer
     } else if let Some(dir) = resize_direction_at(w, h, x, y) {
         CursorIcon::from(dir)
-    } else if is_title_drag_zone(w, maximized, x, y) {
+    } else if is_title_drag_zone(w, maximized, scale, x, y) {
         CursorIcon::Move
     } else {
         CursorIcon::Text

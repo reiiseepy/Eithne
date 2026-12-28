@@ -17,7 +17,7 @@ fn lin4(c: [f32; 4]) -> [f32; 4] {
 }
 
 pub const DEFAULT_BG: [f32; 4] = [0.110, 0.176, 0.247, 1.0]; // #1C2D3F (Night Teal scrim base)
-pub const DEFAULT_FG: [f32; 4] = [0.961, 0.969, 0.980, 1.0]; // #F5F7FA (Snow)
+pub const DEFAULT_FG: [f32; 4] = [0.0667, 0.1294, 0.1765, 1.0]; // #11212D (dark blue-grey)
 const SELECTION_BG: [f32; 4] = [0.333, 0.412, 0.471, 0.70]; // Slate #556978 @70%
 const CURSOR_COLOR: [f32; 4] = [0.831, 0.886, 0.918, 0.90]; // Mist Blue #D4E2EA
 /// Edge-to-edge Winter window (reference): no margin, no header strip, no
@@ -1369,8 +1369,9 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     // the dark left of the mesh (reference does the same). Right side —
     // where the mesh blooms bright — stays untouched.
     let wx = clamp(p.x / max(size.x, 1.0), 0.0, 1.0);
-    let scrim_a = mix(0.45, 0.18, smoothstep(0.15, 0.75, wx)) * inside;
-    out = over(out, vec4<f32>(lin(vec3<f32>(0.110, 0.176, 0.247)), scrim_a));
+    let below_header = smoothstep(44.0, 64.0, p.y);
+    let scrim_a = mix(0.38, 0.0, smoothstep(0.10, 0.70, wx)) * inside * below_header;
+    out = over(out, vec4<f32>(lin(vec3<f32>(0.961, 0.969, 0.980)), scrim_a)); // Snow wash for dark text
 
     // Top-bar pills (reference): dark translucent pills on the gradient.
     // Active = darkest fill + white text; inactive = slate fill + mist text.

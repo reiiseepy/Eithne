@@ -1329,16 +1329,16 @@ fn scene(p: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
 
     let u = p.x / max(size.x, 1.0);
     let v = p.y / max(size.y, 1.0);
-    // Base diagonal: Night Teal → Slate → Arctic/Mist → Snow (earlier
-    // stops so the centre is already pale, like the reference).
-    var col = mix(night, slate, smoothstep(0.0, 0.35, u * 0.7 + v * 0.5));
-    col = mix(col, arctic, smoothstep(0.18, 0.55, u * 0.6 + v * 0.6));
-    col = mix(col, mist, smoothstep(0.38, 0.80, u * 0.55 + v * 0.55));
-    // Soft luminous blooms (Snow/Mist) like the reference's bright pools.
-    col += snow * blob(p, vec2<f32>(size.x * 0.85, size.y * 0.35), max(size.x, size.y) * 0.55) * 0.80;
-    col += mist * blob(p, vec2<f32>(size.x * 0.62, size.y * 0.85), max(size.x, size.y) * 0.50) * 0.55;
-    col += arctic * blob(p, vec2<f32>(size.x * 0.30, size.y * 0.55), max(size.x, size.y) * 0.45) * 0.25;
-    col = mix(col, night, blob(p, vec2<f32>(size.x * -0.05, size.y * 0.05), max(size.x, size.y) * 0.45) * 0.55);
+    // Base diagonal (reference proportions): dark Night Teal holds the
+    // left ~40%, Slate carries the middle, Arctic/Mist only bloom on the
+    // right third. White stays a small pool, never a wash.
+    var col = mix(night, slate, smoothstep(0.05, 0.55, u * 0.8 + v * 0.35));
+    col = mix(col, arctic, smoothstep(0.45, 0.85, u * 0.75 + v * 0.45));
+    col = mix(col, mist, smoothstep(0.65, 1.05, u * 0.65 + v * 0.50));
+    // One soft Snow pool on the right, like the reference's bright core.
+    col += snow * blob(p, vec2<f32>(size.x * 0.82, size.y * 0.42), max(size.x, size.y) * 0.42) * 0.35;
+    col += mist * blob(p, vec2<f32>(size.x * 0.68, size.y * 0.88), max(size.x, size.y) * 0.42) * 0.20;
+    col = mix(col, night, blob(p, vec2<f32>(size.x * -0.08, size.y * 0.02), max(size.x, size.y) * 0.55) * 0.85);
     return col;
 }
 
@@ -1365,13 +1365,13 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     var out = select(vec4<f32>(vec3<f32>(0.96, 0.97, 0.98), 1.0), vec4<f32>(0.0), acrylic);
     out = over(out, vec4<f32>(mesh, inside));
 
-    // Faint left-weighted darkening ONLY so white text stays readable on
-    // the dark left of the mesh (reference does the same). Right side —
-    // where the mesh blooms bright — stays untouched.
+    // Narrow light lift on the left ONLY (below the top bar) so the dark
+    // #11212d text stays readable on the Night Teal, fading to nothing by
+    // mid-window — the mesh keeps its dark-left/bright-right proportions.
     let wx = clamp(p.x / max(size.x, 1.0), 0.0, 1.0);
     let below_header = smoothstep(44.0, 64.0, p.y);
-    let scrim_a = mix(0.38, 0.0, smoothstep(0.10, 0.70, wx)) * inside * below_header;
-    out = over(out, vec4<f32>(lin(vec3<f32>(0.961, 0.969, 0.980)), scrim_a)); // Snow wash for dark text
+    let scrim_a = mix(0.26, 0.0, smoothstep(0.03, 0.38, wx)) * inside * below_header;
+    out = over(out, vec4<f32>(lin(vec3<f32>(0.961, 0.969, 0.980)), scrim_a)); // Snow lift
 
     // Top-bar pills (reference): dark translucent pills on the gradient.
     // Active = darkest fill + white text; inactive = slate fill + mist text.

@@ -16,32 +16,32 @@ fn lin4(c: [f32; 4]) -> [f32; 4] {
     [c[0].powf(2.2), c[1].powf(2.2), c[2].powf(2.2), c[3]]
 }
 
-pub const DEFAULT_BG: [f32; 4] = [0.102, 0.071, 0.063, 1.0]; // #1A1210 (well)
-pub const DEFAULT_FG: [f32; 4] = [1.0, 0.957, 0.925, 1.0]; // #FFF4EC
-const SELECTION_BG: [f32; 4] = [0.851, 0.325, 0.118, 0.70]; // #D9531E @70%
-const CURSOR_COLOR: [f32; 4] = [1.0, 0.690, 0.400, 0.90]; // #FFB066
-/// Floating-card frame (modelled on the SteamIdPatcher window): a backdrop
-/// margin around a sharp-edged frosted panel, header strip with title +
-/// caption buttons across the top. When maximised the margin collapses to
-/// 0, like there. Every UI radius is 0 (circles only in the backdrop).
+pub const DEFAULT_BG: [f32; 4] = [0.110, 0.176, 0.247, 1.0]; // #1C2D3F (Night Teal scrim base)
+pub const DEFAULT_FG: [f32; 4] = [0.961, 0.969, 0.980, 1.0]; // #F5F7FA (Snow)
+const SELECTION_BG: [f32; 4] = [0.333, 0.412, 0.471, 0.70]; // Slate #556978 @70%
+const CURSOR_COLOR: [f32; 4] = [0.831, 0.886, 0.918, 0.90]; // Mist Blue #D4E2EA
+/// Floating-card frame (modelled on the SteamIdPatcher window + the Winter
+/// reference): a backdrop margin around a panel with a light header strip
+/// (centred pill tab, caption buttons right), Winter mesh-gradient body,
+/// and a translucent dark scrim behind the terminal text. Corner radius
+/// is 8px (clearly rounded like the reference, still fairly tight).
 ///
 /// All layout numbers live here once: Rust hit-testing uses them directly
 /// and the background shader receives them through `Uniforms` (see
 /// `layout_uniforms`), so drawing and hit-testing can never drift apart.
 pub const CARD_MARGIN: f32 = 24.0;
-const PAD_X: f32 = 62.0; // text left inset (spec R2); well is PAD_X-10 wide of it
-const HEADER_H: f32 = 56.0;
-const PAD_BOTTOM: f32 = 54.0;
-/// Tab bar under the header: rectangles for each terminal tab + a square
-/// "+" new-tab button.
+/// Panel corner radius (reference: softly rounded, ~8px at 100% DPI).
+pub const CARD_RADIUS: f32 = 8.0;
+const PAD_X: f32 = 62.0; // text left inset; well starts PAD_X-10
+const HEADER_H: f32 = 44.0; // light header strip (pill tab lives inside it)
+const PAD_BOTTOM: f32 = 36.0;
+/// Tabs: white pills centred in the header + a "+" new-tab button.
 pub const TAB_H: f32 = 28.0;
-pub const TAB_W: f32 = 150.0;
+pub const TAB_W: f32 = 170.0;
 const TAB_GAP: f32 = 8.0;
-/// Vertical offset of the tab bar below the header.
-const TAB_TOP_GAP: f32 = 4.0;
-/// Horizontal inset of the header/tab content inside the card.
+/// Horizontal inset of the header content inside the card.
 const CONTENT_INSET: f32 = 26.0;
-const PAD_TOP: f32 = CARD_MARGIN + HEADER_H + TAB_TOP_GAP + TAB_H + 24.0; // 132
+const PAD_TOP: f32 = CARD_MARGIN + HEADER_H + 16.0; // below header + breathing room
 const ATLAS_SIZE: u32 = 1024;
 
 /// Caption buttons in the header (36px circles like SteamIdPatcher's).
@@ -54,9 +54,9 @@ pub enum ChromeButton {
 
 pub fn chrome_button_centers(width: f32, maximized: bool) -> [(f32, f32); 3] {
     let margin = if maximized { 0.0 } else { CARD_MARGIN };
-    let cy = margin + 28.0;
-    let close_x = width - margin - 44.0;
-    [(close_x - 80.0, cy), (close_x - 40.0, cy), (close_x, cy)]
+    let cy = margin + HEADER_H / 2.0;
+    let close_x = width - margin - 34.0;
+    [(close_x - 72.0, cy), (close_x - 36.0, cy), (close_x, cy)]
 }
 
 pub fn chrome_button_at(
@@ -93,17 +93,23 @@ pub enum TabHit {
 
 pub fn tab_bar_y(maximized: bool) -> f32 {
     let margin = if maximized { 0.0 } else { CARD_MARGIN };
-    margin + HEADER_H + TAB_TOP_GAP
+    margin + (HEADER_H - TAB_H) / 2.0
+}
+
+/// Left edge of the centred tab group (tabs + new-tab button) in the header.
+pub fn tab_group_x(width: f32, tab_count: usize) -> f32 {
+    let total = tab_count as f32 * TAB_W
+        + (tab_count.saturating_sub(1) as f32) * TAB_GAP
+        + if tab_count > 0 { TAB_GAP + TAB_H } else { TAB_H };
+    ((width - total) / 2.0).max(0.0)
 }
 
 pub fn tab_hit(width: f32, maximized: bool, tab_count: usize, x: f32, y: f32) -> Option<TabHit> {
-    let _ = width;
     let y0 = tab_bar_y(maximized);
     if y < y0 || y > y0 + TAB_H {
         return None;
     }
-    let margin = if maximized { 0.0 } else { CARD_MARGIN };
-    let start_x = margin + CONTENT_INSET;
+    let start_x = tab_group_x(width, tab_count);
     for i in 0..tab_count {
         let tx = start_x + i as f32 * (TAB_W + TAB_GAP);
         if x >= tx && x <= tx + TAB_W {
@@ -137,7 +143,7 @@ fn layout_uniforms(_scale: f32, acrylic: bool) -> ([f32; 4], [f32; 4], [f32; 4])
     (
         [CARD_MARGIN, HEADER_H, TAB_H, TAB_W],
         [TAB_GAP, CONTENT_INSET, PAD_X, PAD_TOP],
-        [PAD_BOTTOM, TAB_TOP_GAP, if acrylic { 1.0 } else { 0.0 }, 0.0],
+        [PAD_BOTTOM, 0.0, if acrylic { 1.0 } else { 0.0 }, 0.0],
     )
 }
 
@@ -890,19 +896,19 @@ impl Renderer {
             }
         }
 
-        // Header text (SteamIdPatcher style): bold-ish title left, muted
-        // subtitle under it. White on the dark header tint band (spec R3).
+        // Header text (reference): small dark label top-left on the light
+        // header strip. "eithne" is the main label; chrome sits at right.
         {
             let margin = if maximized { 0.0 } else { CARD_MARGIN };
             let title_x = margin + CONTENT_INSET;
-            let title_top = margin + 7.0;
-            let subtitle_top = title_top + self.cell_h * 1.08;
+            let title_top = margin + (HEADER_H - self.cell_h) / 2.0;
+            let subtitle_top = title_top; // single-line header (reference)
             let texts: [(&str, f32, [f32; 4]); 2] = [
-                ("eithne", title_x, lin4([1.0, 1.0, 1.0, 1.0])),
+                ("eithne", title_x, lin4([0.110, 0.176, 0.247, 1.0])), // Night Teal
                 (
                     "personalized shell",
-                    title_x,
-                    lin4([0.91, 0.91, 0.92, 0.95]),
+                    title_x + 8.0 * self.cell_w,
+                    lin4([0.333, 0.412, 0.471, 0.95]), // Slate, after the title
                 ),
             ];
             let tops = [title_top, subtitle_top];
@@ -931,12 +937,11 @@ impl Renderer {
             }
         }
 
-        // Tab bar text: labels + close "x" per tab, "+" for a new tab.
+        // Tab pills in the header: labels + close "x" per tab, "+" new-tab.
         {
-            let margin = if maximized { 0.0 } else { CARD_MARGIN };
             let y0 = tab_bar_y(maximized);
             let top = y0 + (TAB_H - self.cell_h) / 2.0;
-            let start_x = margin + CONTENT_INSET;
+            let start_x = tab_group_x(self.config.width as f32, tab_labels.len());
             let mut draw_text = |instances: &mut Vec<QuadInstance>,
                                  text: &str,
                                  mut x: f32,
@@ -963,11 +968,9 @@ impl Renderer {
             };
             for (i, label) in tab_labels.iter().enumerate() {
                 let tx = start_x + i as f32 * (TAB_W + TAB_GAP);
-                let fg = if i == active_tab {
-                    lin4([0.102, 0.071, 0.063, 1.0]) // #1A1210 on orange
-                } else {
-                    lin4([1.0, 1.0, 1.0, 1.0]) // white on white@14%
-                };
+                // Reference: active pill is near-white with dark text;
+                // inactive pills are translucent with dark text too.
+                let fg = lin4([0.110, 0.176, 0.247, 1.0]); // Night Teal
                 draw_text(&mut instances, label, tx + 14.0, fg);
                 // Centre the "x" in its 26px hit zone (tx+124..tx+150).
                 draw_text(&mut instances, "x", tx + TAB_W - 26.0 + (26.0 - self.cell_w) / 2.0, fg);
@@ -977,8 +980,9 @@ impl Renderer {
                 &mut instances,
                 "+",
                 new_x + TAB_H / 2.0 - self.cell_w / 2.0,
-                lin4([1.0, 1.0, 1.0, 1.0]),
+                lin4([0.110, 0.176, 0.247, 1.0]),
             );
+            let _ = active_tab;
         }
 
         if instances.len() > self.instance_capacity {
@@ -1224,13 +1228,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Full-screen background modelled on the SteamIdPatcher floating card:
-/// borderless sharp-cornered window over a warm taupe backdrop with glossy
-/// orange spheres and rings, a frosted glass panel (blurred scene inside),
-/// a dark recessed well behind the terminal text, and caption buttons
-/// (— ▢ ✕) in the header. Centres must match `chrome_button_centers`
-/// above. Values are linear (the surface is *Srgb), converted from the
-/// sRGB palette hexes via `lin()`.
+/// Full-screen background modelled on the reference Winter window:
+/// borderless rounded window, light header strip with a centred white
+/// pill tab and caption buttons, Winter mesh-gradient body, and a
+/// translucent Night Teal scrim behind the terminal text. Centres must
+/// match `chrome_button_centers` / `tab_hit` above. Values are linear
+/// (the surface is *Srgb), converted from sRGB hexes via `lin()`.
 const GLASS_WGSL: &str = r#"
 struct Uniforms {
     screen_size: vec2<f32>,
@@ -1309,7 +1312,7 @@ fn draw_button(p: vec2<f32>, c: vec2<f32>, kind: u32, _mouse: vec2<f32>) -> vec4
         let d2 = sd_seg(p, c + vec2<f32>(-4.6, 4.6), c + vec2<f32>(4.6, -4.6));
         g = inv_step(0.4, 1.3, min(d1, d2));
     }
-    acc = over(acc, vec4<f32>(vec3<f32>(1.0), g * 0.95));
+    acc = over(acc, vec4<f32>(lin(vec3<f32>(0.110, 0.176, 0.247)), g * 0.95));
     return acc;
 }
 
@@ -1318,50 +1321,27 @@ fn lin(hex: vec3<f32>) -> vec3<f32> {
     return pow(hex, vec3<f32>(2.2));
 }
 
-fn sphere_col(p: vec2<f32>, c: vec2<f32>, r: f32) -> vec3<f32> {
-    let hi = lin(vec3<f32>(1.0, 0.769, 0.420));       // #FFC46B
-    let body = lin(vec3<f32>(1.0, 0.541, 0.180));     // #FF8A2E
-    let shadow = lin(vec3<f32>(0.851, 0.325, 0.118)); // #D9531E
+/// Winter mesh gradient (reference palette): dark Night Teal top-left
+/// flowing to pale Snow bottom-right, with soft Mist/Arctic blooms.
+/// sRGB hexes converted via lin().
+fn scene(p: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
+    let night = lin(vec3<f32>(0.110, 0.176, 0.247)); // #1C2D3F
+    let slate = lin(vec3<f32>(0.333, 0.412, 0.471)); // #556978
+    let arctic = lin(vec3<f32>(0.584, 0.757, 0.820)); // #95C1D1
+    let mist = lin(vec3<f32>(0.831, 0.886, 0.918)); // #D4E2EA
+    let snow = lin(vec3<f32>(0.961, 0.969, 0.980)); // #F5F7FA
 
-    let n = p - c;
-    let hl = exp(-dot(n - vec2<f32>(r * 0.38, -r * 0.38), n - vec2<f32>(r * 0.38, -r * 0.38)) / (r * r * 0.55));
-    let shade = clamp(0.5 + (n.x * 0.7 - n.y) / max(r, 1.0), 0.0, 1.0);
-    var col = mix(body, shadow, smoothstep(0.15, 0.85, shade));
-    col = mix(col, hi, clamp(hl * 1.15, 0.0, 1.0));
-    return col;
-}
-
-fn sphere_mask(p: vec2<f32>, c: vec2<f32>, r: f32, softness: f32) -> f32 {
-    return inv_step(r - softness, r + softness, length(p - c));
-}
-
-fn ring(p: vec2<f32>, c: vec2<f32>, r: f32, tube: f32, softness: f32) -> vec3<f32> {
-    let body = lin(vec3<f32>(1.0, 0.541, 0.180));     // #FF8A2E
-    let hi = lin(vec3<f32>(1.0, 0.769, 0.420));       // #FFC46B
-    let d = abs(length(p - c) - r);
-    let mask = inv_step(tube - softness, tube + softness, d);
-    let n = p - c;
-    let hl = exp(-dot(n - vec2<f32>(r * 0.38, -r * 0.38), n - vec2<f32>(r * 0.38, -r * 0.38)) / (r * r * 0.55));
-    return mix(body, hi, clamp(hl * 1.1, 0.0, 1.0)) * mask;
-}
-
-/// The whole warm backdrop: taupe gradient + orange spheres and rings.
-/// Positions are fractions of window size; radii are fractions of height.
-/// `softness` feathers every shape edge (1.5 crisp outside the panel,
-/// scaled blur reach inside it — see fs_bg).
-fn scene(p: vec2<f32>, size: vec2<f32>, softness: f32) -> vec3<f32> {
-    let t = p.y / max(size.y, 1.0);
-    let col_tl = lin(vec3<f32>(0.725, 0.706, 0.682)); // #B9B4AE
-    let col_bot = lin(vec3<f32>(0.612, 0.514, 0.478)); // #9C837A
-    var col = mix(col_tl, col_bot, smoothstep(0.05, 1.0, t));
-
-    let h = max(size.y, 1.0);
-    col = mix(col, sphere_col(p, vec2<f32>(size.x * 0.80, size.y * 0.02), h * 0.32), sphere_mask(p, vec2<f32>(size.x * 0.80, size.y * 0.02), h * 0.32, softness));
-    col = mix(col, sphere_col(p, vec2<f32>(size.x * 0.10, size.y * 0.92), h * 0.24), sphere_mask(p, vec2<f32>(size.x * 0.10, size.y * 0.92), h * 0.24, softness));
-    col = mix(col, sphere_col(p, vec2<f32>(size.x * 0.07, size.y * 0.50), h * 0.06), sphere_mask(p, vec2<f32>(size.x * 0.07, size.y * 0.50), h * 0.06, softness));
-    col = mix(col, sphere_col(p, vec2<f32>(size.x * 0.97, size.y * 0.62), h * 0.07), sphere_mask(p, vec2<f32>(size.x * 0.97, size.y * 0.62), h * 0.07, softness));
-    col = mix(col, ring(p, vec2<f32>(size.x * 0.36, size.y * 0.10), h * 0.14, h * 0.035, softness), 0.9);
-    col = mix(col, ring(p, vec2<f32>(size.x * 0.60, size.y * 0.86), h * 0.13, h * 0.035, softness), 0.9);
+    let u = p.x / max(size.x, 1.0);
+    let v = p.y / max(size.y, 1.0);
+    // Base diagonal: Night Teal → Slate → Arctic/Mist → Snow.
+    var col = mix(night, slate, smoothstep(0.0, 0.45, u * 0.7 + v * 0.5));
+    col = mix(col, arctic, smoothstep(0.30, 0.75, u * 0.6 + v * 0.6));
+    col = mix(col, mist, smoothstep(0.55, 1.0, u * 0.55 + v * 0.55));
+    // Soft luminous blooms (Snow/Mist) like the reference's bright pools.
+    col += snow * blob(p, vec2<f32>(size.x * 0.85, size.y * 0.35), max(size.x, size.y) * 0.55) * 0.80;
+    col += mist * blob(p, vec2<f32>(size.x * 0.62, size.y * 0.85), max(size.x, size.y) * 0.50) * 0.55;
+    col += arctic * blob(p, vec2<f32>(size.x * 0.30, size.y * 0.55), max(size.x, size.y) * 0.45) * 0.25;
+    col = mix(col, night, blob(p, vec2<f32>(size.x * -0.05, size.y * 0.05), max(size.x, size.y) * 0.45) * 0.55);
     return col;
 }
 
@@ -1374,109 +1354,92 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     let tab_count = uniforms.flags.z;
     let mouse = uniforms.mouse_pos;
 
-    // Panel geometry (4px nearly-sharp corners). Layout comes from the
-    // shared uniforms (layout_uniforms in Rust) — margin 0 when maximised.
+    // Panel geometry (8px corners, like the reference window). Layout
+    // comes from the shared uniforms — margin 0 when maximised.
     let margin = mix(uniforms.layout_a.x, 0.0, maxi);
     let acrylic = uniforms.layout_c.z > 0.5;
-    let d = sd_rbox(p - size * 0.5, size * 0.5 - vec2<f32>(margin), 4.0);
+    let d = sd_rbox(p - size * 0.5, size * 0.5 - vec2<f32>(margin), 8.0);
     let inside = inv_step(-1.0, 1.0, d);
 
-    // Real acrylic: outside the panel is fully transparent (DWM blurs the
-    // live desktop behind it); inside is a dark frosted tint over that
-    // blur. Opaque fallback keeps the procedural warm scene.
-    let crisp = scene(p, size, 1.5);
-    var out = select(vec4<f32>(crisp, 1.0), vec4<f32>(0.0), acrylic);
+    // Body: Winter mesh gradient clipped to the panel. Outside the panel:
+    // pale desktop backdrop (opaque fallback) or transparent (acrylic).
+    let mesh = scene(p, size);
+    var out = select(vec4<f32>(vec3<f32>(0.96, 0.97, 0.98), 1.0), vec4<f32>(0.0), acrylic);
     if (!acrylic) {
-        let shadow = exp(-max(d, 0.0) * 0.055) * (1.0 - inside) * (1.0 - maxi);
-        out = over(out, vec4<f32>(vec3<f32>(0.0), shadow * 0.5));
-        var panel_col = mix(crisp, vec3<f32>(1.0), 0.12);
-        panel_col *= 1.0 + noise(floor(p)) * 0.015;
-        out = over(out, vec4<f32>(panel_col, inside));
-    } else {
-        // Medium frost: dark #1A1210 tint at 55% over the live acrylic.
-        out = over(out, vec4<f32>(
-            lin(vec3<f32>(0.102, 0.071, 0.063)),
-            inside * 0.55,
-        ));
+        // Soft shadow bleeding outside the panel edge.
+        let shadow = exp(-max(d, 0.0) * 0.045) * (1.0 - inside) * (1.0 - maxi);
+        out = over(out, vec4<f32>(vec3<f32>(0.05, 0.08, 0.11), shadow * 0.35));
     }
+    out = over(out, vec4<f32>(mesh, inside));
 
-    // Dark recessed well behind the terminal text: x PAD_X-10..w-PAD_X+10,
-    // y PAD_TOP-12..h-PAD_BOTTOM+10 in both window states (spec R2), so the
-    // text grid never leaves it.
+    // Translucent Night Teal scrim behind the terminal text (reference:
+    // text sits on the darker left of the mesh). Heavier on the left where
+    // text lives, fading right so the pale gradient glows through. The
+    // text grid (PAD_X..w-PAD_X, PAD_TOP..h-PAD_BOTTOM) stays inside it.
     let pad_x = uniforms.layout_b.z;
     let pad_top = uniforms.layout_b.w;
     let pad_bottom = uniforms.layout_c.x;
     let well_c = vec2<f32>(size.x * 0.5, (pad_top - 12.0 + size.y - pad_bottom + 10.0) * 0.5);
     let well_h = vec2<f32>((size.x - 2.0 * (pad_x - 10.0)) * 0.5, (size.y - pad_bottom + 10.0 - (pad_top - 12.0)) * 0.5);
-    let wd = sd_rbox(p - well_c, well_h, 4.0);
-    let well_a = select(0.62, 0.70, acrylic);
-    out = over(out, vec4<f32>(lin(vec3<f32>(0.102, 0.071, 0.063)), inv_step(-1.0, 1.0, wd) * well_a)); // #1A1210
+    let wd = sd_rbox(p - well_c, well_h, 8.0);
+    let well_mask = inv_step(-1.0, 1.0, wd);
+    let wx = clamp((p.x - (pad_x - 10.0)) / max(size.x - 2.0 * (pad_x - 10.0), 1.0), 0.0, 1.0);
+    let scrim_a = mix(0.62, 0.22, wx) * well_mask;
+    out = over(out, vec4<f32>(lin(vec3<f32>(0.110, 0.176, 0.247)), scrim_a)); // Night Teal
     let wring = inv_step(0.5, 1.3, abs(wd + 0.5));
-    out = over(out, vec4<f32>(vec3<f32>(1.0), wring * 0.16));
+    out = over(out, vec4<f32>(vec3<f32>(1.0), wring * 0.10));
 
-    // Dark tint band behind header + tab bar: white text on light taupe
-    // would be unreadable (spec R3).
+    // Light header strip (reference): Snow band at the top of the panel.
     let header_h = uniforms.layout_a.y;
     let tab_h = uniforms.layout_a.z;
     let tab_w = uniforms.layout_a.w;
     let tab_gap = uniforms.layout_b.x;
     let content_inset = uniforms.layout_b.y;
-    let tab_top_gap = uniforms.layout_c.y;
-    let band_h = header_h + tab_top_gap + tab_h;
+    let band_h = header_h;
     let band_d = sd_rbox(
         p - vec2<f32>(size.x * 0.5, margin + band_h * 0.5),
         vec2<f32>(size.x * 0.5 - margin, band_h * 0.5),
-        4.0,
+        8.0,
     );
-    let band_a = select(0.30, 0.75, acrylic);
+    // Reference header: light Snow strip (slightly translucent in acrylic).
+    let band_fill = lin(vec3<f32>(0.961, 0.969, 0.980));
+    let band_rgb = mix(band_fill, vec3<f32>(0.92, 0.94, 0.96), 0.0);
     out = over(out, vec4<f32>(
-        lin(vec3<f32>(0.102, 0.071, 0.063)),
-        inv_step(-1.0, 1.0, band_d) * band_a * inside,
+        band_rgb,
+        inv_step(-1.0, 1.0, band_d) * select(1.0, 0.82, acrylic) * inside,
     ));
+    // Hairline under the header where it meets the mesh body.
+    let hline = inv_step(0.5, 1.2, abs(p.y - (margin + band_h) + 0.5));
+    out = over(out, vec4<f32>(lin(vec3<f32>(0.110, 0.176, 0.247)), hline * 0.20 * inside));
 
-    // Tab bar rectangles + square new-tab button (match tab_hit in Rust).
-    let tab_cy = margin + header_h + tab_top_gap + tab_h * 0.5;
-    let tab_start_x = margin + content_inset;
+    // Header pills: active = solid white, inactive = white @55%, both
+    // pill-shaped (radius = half height), centred in the header.
+    let tab_cy = margin + header_h * 0.5;
+    let group_w = tab_count * tab_w + max(tab_count - 1.0, 0.0) * tab_gap + tab_gap + tab_h;
+    let tab_start_x = max((size.x - group_w) * 0.5, 0.0);
     for (var i = 0u; i < 16u; i++) {
         if (f32(i) >= tab_count) { break; }
         let tc = vec2<f32>(tab_start_x + f32(i) * (tab_w + tab_gap) + tab_w * 0.5, tab_cy);
-        let td = sd_rbox(p - tc, vec2<f32>(tab_w * 0.5, tab_h * 0.5), 4.0);
-        var fill = vec3<f32>(1.0);
-        var fa = 0.14; // inactive fallback: white at 14%
-        var ring_a = 0.45;
-        if (acrylic) {
-            // Glass mode: dark fill so white labels pass contrast over
-            // bright wallpaper (audit: white@14% tops out ~3.5:1).
-            fill = lin(vec3<f32>(0.102, 0.071, 0.063));
-            fa = 0.30;
-        }
-        if (f32(i) == active_tab) {
-            fill = lin(vec3<f32>(1.0, 0.541, 0.180)); // #FF8A2E
-            fa = 0.95;
-            ring_a = 0.25;
-        }
-        out = over(out, vec4<f32>(fill, inv_step(-1.0, 1.0, td) * fa));
+        let td = sd_rbox(p - tc, vec2<f32>(tab_w * 0.5, tab_h * 0.5), tab_h * 0.5);
+        var fa = 0.55;
+        if (f32(i) == active_tab) { fa = 1.0; }
+        out = over(out, vec4<f32>(vec3<f32>(1.0), inv_step(-1.0, 1.0, td) * fa));
         let tring = inv_step(0.5, 1.2, abs(td + 0.5));
-        out = over(out, vec4<f32>(vec3<f32>(1.0), tring * ring_a));
+        out = over(out, vec4<f32>(vec3<f32>(1.0), tring * 0.35));
     }
     let new_c = vec2<f32>(tab_start_x + tab_count * (tab_w + tab_gap) + tab_h * 0.5, tab_cy);
-    let nd = sd_rbox(p - new_c, vec2<f32>(tab_h * 0.5, tab_h * 0.5), 4.0);
-    let new_fill = select(vec3<f32>(1.0), lin(vec3<f32>(0.102, 0.071, 0.063)), acrylic);
-    let new_a = select(0.14, 0.30, acrylic);
-    out = over(out, vec4<f32>(new_fill, inv_step(-1.0, 1.0, nd) * new_a));
-    let nring = inv_step(0.5, 1.2, abs(nd + 0.5));
-    out = over(out, vec4<f32>(vec3<f32>(1.0), nring * 0.45));
+    let nd = sd_rbox(p - new_c, vec2<f32>(tab_h * 0.5, tab_h * 0.5), tab_h * 0.5);
+    out = over(out, vec4<f32>(vec3<f32>(1.0), inv_step(-1.0, 1.0, nd) * 0.55));
 
     // Caption buttons in the header (centres match chrome_button_centers).
-    let close_c = vec2<f32>(size.x - margin - 44.0, margin + 28.0);
-    out = over(out, draw_button(p, close_c - vec2<f32>(80.0, 0.0), 0u, mouse));
-    out = over(out, draw_button(p, close_c - vec2<f32>(40.0, 0.0), 1u, mouse));
+    let close_c = vec2<f32>(size.x - margin - 34.0, margin + header_h * 0.5);
+    out = over(out, draw_button(p, close_c - vec2<f32>(72.0, 0.0), 0u, mouse));
+    out = over(out, draw_button(p, close_c - vec2<f32>(36.0, 0.0), 1u, mouse));
     out = over(out, draw_button(p, close_c, 2u, mouse));
 
-    // Card border LAST (after the header band it would otherwise erase
-    // the top edge), then premultiply for the composition swapchain.
+    // Card border LAST: thin dark edge like the reference window.
     let ring = inv_step(0.3, 0.9, abs(d + 0.4));
-    out = over(out, vec4<f32>(vec3<f32>(1.0), ring * 0.45));
+    out = over(out, vec4<f32>(lin(vec3<f32>(0.110, 0.176, 0.247)), ring * 0.35));
 
     if (acrylic) {
         return vec4<f32>(out.rgb * out.a, out.a);

@@ -786,7 +786,8 @@ impl Shell {
         let cwd = env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| ".".into());
-        format!("eithne:{cwd}> ")
+        // Light-blue prompt like the reference (typed input stays default fg).
+        format!("\x1b[38;2;159;195;216meithne:{cwd}> \x1b[0m")
     }
 
     fn repl(&mut self) -> i32 {

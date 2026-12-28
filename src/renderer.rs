@@ -16,8 +16,8 @@ fn lin4(c: [f32; 4]) -> [f32; 4] {
     [c[0].powf(2.2), c[1].powf(2.2), c[2].powf(2.2), c[3]]
 }
 
-pub const DEFAULT_BG: [f32; 4] = [0.110, 0.176, 0.247, 1.0]; // #1C2D3F (Night Teal scrim base)
-pub const DEFAULT_FG: [f32; 4] = [0.0667, 0.1294, 0.1765, 1.0]; // #11212D (dark blue-grey)
+pub const DEFAULT_BG: [f32; 4] = [0.110, 0.176, 0.247, 1.0]; // #1C2D3F (Night Teal, matches mesh left)
+pub const DEFAULT_FG: [f32; 4] = [0.831, 0.886, 0.918, 1.0]; // #D4E2EA (Mist Blue, light text on dark left)
 const SELECTION_BG: [f32; 4] = [0.333, 0.412, 0.471, 0.70]; // Slate #556978 @70%
 const CURSOR_COLOR: [f32; 4] = [0.831, 0.886, 0.918, 0.90]; // Mist Blue #D4E2EA
 /// Edge-to-edge Winter window (reference): no margin, no header strip, no
@@ -1317,9 +1317,12 @@ fn lin(hex: vec3<f32>) -> vec3<f32> {
     return pow(hex, vec3<f32>(2.2));
 }
 
-/// Winter mesh gradient (reference palette): dark Night Teal top-left
-/// flowing to pale Snow bottom-right, with soft Mist/Arctic blooms.
-/// sRGB hexes converted via lin().
+/// Winter 5-stop mesh (exact reference palette + layout):
+///   Night Teal #1C2D3F → Slate #556978 → Arctic #95C1D1 → Mist #D4E2EA → Snow #F5F7FA
+/// Control points match the Figma/reference image: deep teal top-left,
+/// slate sweeping the middle/bottom-left, one Arctic bloom mid-right,
+/// Mist wash right, single soft Snow core right-of-centre. White is a
+/// small pool only — never a wash across the window.
 fn scene(p: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
     let night = lin(vec3<f32>(0.110, 0.176, 0.247)); // #1C2D3F
     let slate = lin(vec3<f32>(0.333, 0.412, 0.471)); // #556978
@@ -1329,16 +1332,18 @@ fn scene(p: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
 
     let u = p.x / max(size.x, 1.0);
     let v = p.y / max(size.y, 1.0);
-    // Base diagonal (reference proportions): dark Night Teal holds the
-    // left ~40%, Slate carries the middle, Arctic/Mist only bloom on the
-    // right third. White stays a small pool, never a wash.
-    var col = mix(night, slate, smoothstep(0.05, 0.55, u * 0.8 + v * 0.35));
-    col = mix(col, arctic, smoothstep(0.45, 0.85, u * 0.75 + v * 0.45));
-    col = mix(col, mist, smoothstep(0.65, 1.05, u * 0.65 + v * 0.50));
-    // One soft Snow pool on the right, like the reference's bright core.
-    col += snow * blob(p, vec2<f32>(size.x * 0.82, size.y * 0.42), max(size.x, size.y) * 0.42) * 0.35;
-    col += mist * blob(p, vec2<f32>(size.x * 0.68, size.y * 0.88), max(size.x, size.y) * 0.42) * 0.20;
-    col = mix(col, night, blob(p, vec2<f32>(size.x * -0.08, size.y * 0.02), max(size.x, size.y) * 0.55) * 0.85);
+    // Base: Night Teal (left/top) → Slate (middle) → Arctic (right).
+    var col = mix(night, slate, smoothstep(0.10, 0.62, u * 0.85 + v * 0.30));
+    col = mix(col, arctic, smoothstep(0.48, 0.92, u * 0.80 + v * 0.35));
+    // Mist wash only on the far right/bottom-right.
+    col = mix(col, mist, smoothstep(0.72, 1.08, u * 0.70 + v * 0.45));
+    // Single soft Snow core, right-of-centre (reference bright pool).
+    col += snow * blob(p, vec2<f32>(size.x * 0.78, size.y * 0.42), max(size.x, size.y) * 0.38) * 0.30;
+    // Arctic bloom low-right, like the reference's lower glow.
+    col += arctic * blob(p, vec2<f32>(size.x * 0.72, size.y * 0.95), max(size.x, size.y) * 0.45) * 0.18;
+    // Deep Night Teal anchor top-left + bottom-left slate depth.
+    col = mix(col, night, blob(p, vec2<f32>(size.x * -0.06, size.y * 0.0), max(size.x, size.y) * 0.55) * 0.80);
+    col = mix(col, slate, blob(p, vec2<f32>(size.x * 0.02, size.y * 1.05), max(size.x, size.y) * 0.55) * 0.45);
     return col;
 }
 
@@ -1365,13 +1370,8 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     var out = select(vec4<f32>(vec3<f32>(0.96, 0.97, 0.98), 1.0), vec4<f32>(0.0), acrylic);
     out = over(out, vec4<f32>(mesh, inside));
 
-    // Narrow light lift on the left ONLY (below the top bar) so the dark
-    // #11212d text stays readable on the Night Teal, fading to nothing by
-    // mid-window — the mesh keeps its dark-left/bright-right proportions.
-    let wx = clamp(p.x / max(size.x, 1.0), 0.0, 1.0);
-    let below_header = smoothstep(44.0, 64.0, p.y);
-    let scrim_a = mix(0.26, 0.0, smoothstep(0.03, 0.38, wx)) * inside * below_header;
-    out = over(out, vec4<f32>(lin(vec3<f32>(0.961, 0.969, 0.980)), scrim_a)); // Snow lift
+    // Light text (Mist/Snow) sits directly on the mesh like the reference
+    // — no scrim. (The prompt reads light-blue on the dark left.)
 
     // Top-bar pills (reference): dark translucent pills on the gradient.
     // Active = darkest fill + white text; inactive = slate fill + mist text.
@@ -1385,7 +1385,7 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
     for (var i = 0u; i < 16u; i++) {
         if (f32(i) >= tab_count) { break; }
         let tc = vec2<f32>(tab_start_x + f32(i) * (tab_w + tab_gap) + tab_w * 0.5, tab_cy);
-        let td = sd_rbox(p - tc, vec2<f32>(tab_w * 0.5, tab_h * 0.5), tab_h * 0.5);
+        let td = sd_rbox(p - tc, vec2<f32>(tab_w * 0.5, tab_h * 0.5), 4.0);
         var fa = 0.35;
         if (f32(i) == active_tab) { fa = 0.55; }
         out = over(out, vec4<f32>(lin(vec3<f32>(0.110, 0.176, 0.247)), inv_step(-1.0, 1.0, td) * fa));
@@ -1393,7 +1393,7 @@ fn fs_bg(in: VsOut) -> @location(0) vec4<f32> {
         out = over(out, vec4<f32>(vec3<f32>(1.0), tring * 0.30));
     }
     let new_c = vec2<f32>(tab_start_x + tab_count * (tab_w + tab_gap) + tab_h * 0.5, tab_cy);
-    let nd = sd_rbox(p - new_c, vec2<f32>(tab_h * 0.5, tab_h * 0.5), tab_h * 0.5);
+    let nd = sd_rbox(p - new_c, vec2<f32>(tab_h * 0.5, tab_h * 0.5), 4.0);
     out = over(out, vec4<f32>(lin(vec3<f32>(0.110, 0.176, 0.247)), inv_step(-1.0, 1.0, nd) * 0.35));
 
     // Caption buttons in the top bar (centres match chrome_button_centers).
